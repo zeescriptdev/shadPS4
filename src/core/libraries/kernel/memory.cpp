@@ -247,6 +247,7 @@ static s32 NameDirectMapping(s32 result, VAddr addr, u64 len, const char* name) 
 
 s32 PS4_SYSV_ABI sceKernelMapNamedDirectMemory(VAddr* addr, u64 len, s32 prot, s32 flags,
                                                s64 phys_addr, u64 alignment, const char* name) {
+    LOG_INFO(Kernel_Vmm, "caller = {:#x}", reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     const s32 ret =
         MapDirectMemoryImpl(GAME_DMEM_POOL, addr, len, prot, flags, phys_addr, alignment);
     return NameDirectMapping(ret, *addr, len, name);
@@ -254,6 +255,7 @@ s32 PS4_SYSV_ABI sceKernelMapNamedDirectMemory(VAddr* addr, u64 len, s32 prot, s
 
 s32 PS4_SYSV_ABI sceKernelMapDirectMemory(VAddr* addr, u64 len, s32 prot, s32 flags, s64 phys_addr,
                                           u64 alignment) {
+    LOG_INFO(Kernel_Vmm, "caller = {:#x}", reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     return MapDirectMemoryImpl(GAME_DMEM_POOL, addr, len, prot, flags, phys_addr, alignment);
 }
 
@@ -271,6 +273,7 @@ s32 PS4_SYSV_ABI sceKernelInternalMapNamedDirectMemory(s32 pool_id, VAddr* addr,
 
 s32 PS4_SYSV_ABI sceKernelMapDirectMemory2(VAddr* addr, u64 len, s32 type, s32 prot, s32 flags,
                                            s64 phys_addr, u64 alignment) {
+    LOG_INFO(Kernel_Vmm, "caller = {:#x}", reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     LOG_INFO(Kernel_Vmm,
              "in_addr = {:#x}, len = {:#x}, prot = {:#x}, flags = {:#x}, "
              "phys_addr = {:#x}, alignment = {:#x}",
@@ -520,12 +523,35 @@ u32 PS4_SYSV_ABI sceKernelIsAddressSanitizerEnabled() {
 
 s32 PS4_SYSV_ABI sceKernelBatchMap(OrbisKernelBatchMapEntry* entries, s32 numEntries,
                                    s32* numEntriesOut) {
+    LOG_INFO(Kernel_Vmm, "caller = {:#x}", reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    {
+        const auto* code = reinterpret_cast<const u8*>(0x400000ULL + 0x767f8e3ULL);
+        LOG_INFO(Kernel_Vmm, "code@767f8e3 = {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+                 code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7], code[8], code[9]);
+        const u64 mgr = *reinterpret_cast<const u64*>(0x400000ULL + 0xfef2d80ULL);
+        if (mgr) {
+            const u64 a0 = *reinterpret_cast<const u64*>(mgr + 0x2198108);
+            const u64 a1 = *reinterpret_cast<const u64*>(mgr + 0x2198130);
+            LOG_INFO(Kernel_Vmm, "mgr = {:#x} alloc0 = {:#x} base0 = {:#x} size0 = {:#x} alloc1 = {:#x} base1 = {:#x}",
+                     mgr, a0, a0 ? *reinterpret_cast<const u64*>(a0 + 0x110) : 0,
+                     a0 ? *reinterpret_cast<const u64*>(a0 + 0x118) : 0, a1,
+                     a1 ? *reinterpret_cast<const u64*>(a1 + 0x110) : 0);
+        }
+        const auto* frame = reinterpret_cast<const u64*>(__builtin_frame_address(0));
+        for (int k = 0; k < 2048; k++) {
+            const u64 v = frame[k];
+            if (v > 0x400000 && v < 0xbe00000) {
+                LOG_INFO(Kernel_Vmm, "stack[{}] = {:#x} (va {:#x})", k, v, v - 0x400000);
+            }
+        }
+    }
     return sceKernelBatchMap2(entries, numEntries, numEntriesOut,
                               static_cast<s32>(MemoryMapFlags::Fixed));
 }
 
 s32 PS4_SYSV_ABI sceKernelBatchMap2(OrbisKernelBatchMapEntry* entries, s32 numEntries,
                                     s32* numEntriesOut, s32 flags) {
+    LOG_INFO(Kernel_Vmm, "caller = {:#x}", reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     s32 result = ORBIS_OK;
     s32 processed = 0;
     for (s32 i = 0; i < numEntries; i++, processed++) {
@@ -533,6 +559,10 @@ s32 PS4_SYSV_ABI sceKernelBatchMap2(OrbisKernelBatchMapEntry* entries, s32 numEn
             result = ORBIS_KERNEL_ERROR_EINVAL;
             break; // break and assign a value to numEntriesOut.
         }
+
+        LOG_INFO(Kernel_Vmm, "batch entry {}: start = {:#x}, length = {:#x}, offset = {:#x}, op = {}",
+                 i, reinterpret_cast<uintptr_t>(entries[i].start), entries[i].length,
+                 entries[i].offset, static_cast<s32>(entries[i].operation));
 
         switch (entries[i].operation) {
         case MemoryOpTypes::ORBIS_KERNEL_MAP_OP_MAP_DIRECT: {
