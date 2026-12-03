@@ -646,6 +646,7 @@ u32 GetMouseWheelEvent(const SDL_Event& event) {
 
 InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e) {
     u8 gamepad = 1;
+    u8 pad_index = 0;
     switch (e.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
@@ -660,11 +661,19 @@ InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e) {
                           e.type == SDL_EVENT_MOUSE_WHEEL, 0);
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
-        gamepad = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gbutton.which) + 1;
+        pad_index = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gbutton.which);
+        if (pad_index >= 5) {
+            return InputEvent(InputID(InputType::Count, SDL_UNMAPPED, 0));
+        }
+        gamepad = pad_index + 1;
         return InputEvent({InputType::Controller, (u32)e.gbutton.button, gamepad}, e.gbutton.down,
                           0);
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-        gamepad = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gaxis.which) + 1;
+        pad_index = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gaxis.which);
+        if (pad_index >= 5) {
+            return InputEvent(InputID(InputType::Count, SDL_UNMAPPED, 0));
+        }
+        gamepad = pad_index + 1;
         return InputEvent({InputType::Axis, (u32)e.gaxis.axis, gamepad}, true, e.gaxis.value / 256);
     default:
         return InputEvent();

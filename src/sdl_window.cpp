@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+#include <cstring>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
@@ -402,7 +404,21 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
     }
 }
 
+static bool DebugPadEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SHADPS4_DBG_PAD");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
 void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
+    if (DebugPadEnabled() && (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+                              event->type == SDL_EVENT_GAMEPAD_BUTTON_UP)) {
+        LOG_INFO(Input, "DBG_PAD button: id {} button {} down {} slot {}", event->gbutton.which,
+                 event->gbutton.button, event->gbutton.down,
+                 controllers.GetGamepadIndexFromJoystickId(event->gbutton.which));
+    }
     bool input_down = event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
                       event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
     Input::InputEvent input_event = Input::InputBinding::GetInputEventFromSDLEvent(*event);
@@ -411,8 +427,10 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
     // as it would break the entire touchpad handling
     // You can still bind other things to it though
     if (event->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
-        controllers[controllers.GetGamepadIndexFromJoystickId(event->gbutton.which)]->Button(
-            OrbisPadButtonDataOffset::TouchPad, input_down);
+        const u8 touch_button_pad = controllers.GetGamepadIndexFromJoystickId(event->gbutton.which);
+        if (touch_button_pad < 5) {
+            controllers[touch_button_pad]->Button(OrbisPadButtonDataOffset::TouchPad, input_down);
+        }
         return;
     }
 
@@ -440,10 +458,12 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
     case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
     case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
     case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
-        controllers[controllers.GetGamepadIndexFromJoystickId(event->gtouchpad.which)]
-            ->SetTouchpadState(event->gtouchpad.finger,
-                               event->type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP, event->gtouchpad.x,
-                               event->gtouchpad.y);
+        gamepad = controllers.GetGamepadIndexFromJoystickId(event->gtouchpad.which);
+        if (gamepad < 5) {
+            controllers[gamepad]->SetTouchpadState(event->gtouchpad.finger,
+                                                   event->type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
+                                                   event->gtouchpad.x, event->gtouchpad.y);
+        }
         return;
     default:
         break;

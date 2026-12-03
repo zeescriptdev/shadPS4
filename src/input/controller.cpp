@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -269,6 +270,14 @@ bool GameController::SetVibration(u8 smallMotor, u8 largeMotor) {
 
 static bool is_first_check = true;
 
+static bool DebugPadEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SHADPS4_DBG_PAD");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
 void GameControllers::TryOpenSDLControllers() {
     using namespace Libraries::UserService;
     int controller_count;
@@ -292,6 +301,11 @@ void GameControllers::TryOpenSDLControllers() {
                 }
             }
             if (!still_connected) {
+                if (DebugPadEnabled()) {
+                    const char* name = SDL_GetGamepadName(pad);
+                    LOG_INFO(Input, "DBG_PAD disconnect: slot {} id {} name \"{}\"", i, id,
+                             name ? name : "(null)");
+                }
                 SDL_CloseGamepad(pad);
                 controllers[i]->DisconnectController();
                 controllers[i]->user_id = -1;
@@ -356,16 +370,38 @@ void GameControllers::TryOpenSDLControllers() {
             UserManagement.LoginUser(u, 1);
         }
     }
+    if (DebugPadEnabled() && new_joysticks != nullptr) {
+        for (int j = 0; j < controller_count; j++) {
+            const SDL_JoystickID id = new_joysticks[j];
+            const char* name = SDL_GetGamepadNameForID(id);
+            char guid_str[33] = {};
+            SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid_str, sizeof(guid_str));
+            int slot = -1;
+            for (int i = 0; i < 5; i++) {
+                SDL_Gamepad* pad = controllers[i]->m_sdl_gamepad;
+                if (pad != nullptr && SDL_GetGamepadID(pad) == id) {
+                    slot = i;
+                    break;
+                }
+            }
+            LOG_INFO(Input, "DBG_PAD device: id {} name \"{}\" guid {} slot {}", id,
+                     name ? name : "(null)", guid_str, slot);
+        }
+    }
     SDL_free(new_joysticks);
 }
 u8 GameControllers::GetGamepadIndexFromJoystickId(SDL_JoystickID id) {
     auto g = SDL_GetGamepadFromID(id);
-    ASSERT(g != nullptr);
+    if (g == nullptr) {
+        LOG_WARNING(Input, "unknown gamepad, ignored (joystick id {})", id);
+        return -1;
+    }
     for (int i = 0; i < 5; i++) {
         if (controllers[i]->m_sdl_gamepad == g) {
             return i;
         }
     }
+    LOG_WARNING(Input, "unknown gamepad, ignored (joystick id {})", id);
     // LOG_TRACE(Input, "Gamepad index: {}", index);
     return -1;
 }
