@@ -40,11 +40,11 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 ## Plan status (2026-12-03 23:12)
 - Step 1 (git, settings, stable): done. Project repo initialised 2026-12-03 (branch `main`, identity `zeescriptdev`, first commit tagged `stable-20261203-build-gfx11`); `BUILDS.md` written (checksums measured; commit of each bisect build not checked against its binary).
 - Step 2 (gamepad): 2b launch guard done. 2c in progress (23:15): Sonnet agent on branch `re4-gfx11c` (from `re4-gfx11`) in `src/shadPS4`, build dir `build-gfx11c`, log `src/build-gfx11c.log`. Scope widened from one file to three, because `GetGamepadIndexFromJoystickId` returns `u8` 255 for not-found and callers index with it: `src/input/controller.cpp`, `src/sdl_window.cpp` (~414, ~443), `src/input/input_handler.cpp` (~663, ~667) get "skip when not < 5" guards. Change is left uncommitted for review; no-pad launch check not run yet. NOT done: 2a, 2d, 2e.
-- Step 3 (is gfx12 slow?): the 23:05 job from the previous chat died at about 23:12 in the middle of `gfx12-run1` (no row written, hold not re-created; inference: killed when that chat ended). Only row: `gfx11-run1`: first frame 29 s, title 60.0 fps median, gameplay 23.0 fps median, min 1, 2 s below 5 fps, longest gap 4 s, GPU 46%/47%, 0 pad attaches. Rerun started 23:14 from the new chat as one background loop: `gfx12-run1`, `gfx11-run2`, `gfx12-run2`; it creates `logs/.game-hold` when it ends. Note: `gfx12-run1` is not a true cold run (the killed run already warmed caches for about 2.5 min).
-- Step 4 (bisect) only if Step 3 shows gfx12 warm slower than gfx11. Step 5 (ready checks) not started.
+- Step 3 (is gfx12 slow?): done 23:24. `build-gfx12` is faster, not slower: gameplay median 34.0 and 34.5 fps against 23.0 and 25.0 for `build-gfx11`, 0 s below 5 fps against 2 and 1, title 60 fps for both, 0 pad attaches, 0 crash reports (table in `BUILDS.md`). Limits: the measured "gameplay" scene is the attaché-case screen opened by the autopress, not free movement; `gfx12-run2` ended with status `timeout` (reason not checked); gfx12 screenshot shows a thin dark line across the case that gfx11 does not. `logs/.game-hold` is ON again since 23:24.
+- Step 4 (bisect): skipped, gfx12 is not slower. Step 5 (ready checks) not started. Project tag `re4-gfx12` marks the measurement.
 
 ## Next steps
-1. When the measurement loop ends: read `logs/bisect-20261203/table.tsv` and the `*-game.png` screenshots; decide Step 4 or skip.
+1. Make the measurement scene real gameplay (the autopress must not leave the case open), then Step 5 checks on `build-gfx12`.
 2. Review the `re4-gfx11c` diff (three files), then the no-pad launch check through `tools/agent-run.sh` (needs the hold off: ask the user). After that: commit in the emulator repo, tag, `BUILDS.md` row, project commit.
 3. User steps 2a (replug pad, `tools/pad-status.sh`, browser gamepad tester) and 2d (`SHADPS4_DBG_PAD=1 ./play-re4.sh --record build-gfx11c`, press buttons in the menu).
 4. `docs/README.md` and `docs/troubleshooting.md` were updated 23:15; still unknown there: driver restore commands from the bundle, meaning of several `SHADPS4_DBG_*` switches.
@@ -59,6 +59,7 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 ## Rules agreed with the user
 - Nothing is called ready before it is verified by a real run. One change at a time.
 - Local commits only as listed in the plan: one-line message, identity `zeescriptdev`, no `Co-Authored-By`, no attribution footer. No push to GitHub and no upstream PR without a separate go-ahead.
+- User instructions 2026-12-03 23:17: keep going until the game is smooth with good graphics; every build that measures better than the previous best gets a local commit and tag in the emulator, driver (if changed) and project repos plus a `BUILDS.md` row (tag `re4-<build>`; `stable-<date>-<build>` only after Step 5 and a user play). When a build is smooth with good graphics, a Haiku agent runs a short scripted play session through `tools/agent-run.sh`.
 - No comments in code. Never lldb (it wedges Rosetta); use `sample`. Use `/bin/ls` and `/bin/cat` (aliases can hang).
 - A test run that ends "exited" early may have been closed by the user: not a crash.
 

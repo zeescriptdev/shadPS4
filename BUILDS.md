@@ -5,7 +5,7 @@ Checksums are the first 12 hex chars of `shasum -a 256` (measured 2026-12-03). E
 | build | emulator tag/commit | driver tag/commit | settings snapshot | sha256 shadps4 | sha256 driver | status |
 |---|---|---|---|---|---|---|
 | build-gfx11 | `re4-gfx11` (cb35f641), also `stable-20261203-build-gfx11` | `kk-gfx11` (bab26a9d5d6), also `stable-20261203-build-gfx11` | config/build-gfx11.json | 582e1a117982 | f87410972c5f | stable (user played without a crash) |
-| build-gfx12 | `re4-gfx12` (4deec4cd) | `kk-gfx12` (a8dba7b18e4) | config/build-gfx12.json | 02aabb8f65bb | a49ca12a898c | not verified |
+| build-gfx12 | `re4-gfx12` (4deec4cd) | `kk-gfx12` (a8dba7b18e4) | config/build-gfx12.json | 02aabb8f65bb | a49ca12a898c | measured faster than build-gfx11 (see Measurements); Step 5 checks and user play not done |
 | build-gfx12-cpu | no tag (patch gfx12-cpu.patch, frame time; HANDOFF names commit 068be166 for it) | `kk-gfx11` (same dylib hash as build-gfx11) | config/default.json | 66dea31bed90 | f87410972c5f | bisect build, not verified |
 | build-gfx12-drv | `re4-gfx11` (same shadps4 hash as build-gfx11) | `kk-gfx12` (same dylib hash as build-gfx12) | config/default.json | 582e1a117982 | a49ca12a898c | bisect build, not verified |
 | build-gfx12-gfx2 | no tag (colour fix; HANDOFF names commit 4deec4cd; patch file gfx12-gfx.patch) | `kk-gfx11` (same dylib hash as build-gfx11) | config/default.json | 5a0f19c9b1b6 | f87410972c5f | bisect build, not verified |
@@ -17,6 +17,18 @@ Checksums are the first 12 hex chars of `shasum -a 256` (measured 2026-12-03). E
 Older builds: folders and patch files only, source not rebuilt as commits (`build-gfx` to `build-gfx10`, `-dbg` variants, `build-audio3d`, `build-sxlock`, `build-instrumented`, `build-gfx11-base`, `build-gfx11-dbg`).
 
 Settings snapshots: only `build-gfx11.json`, `build-gfx12.json` and `build-gfx12-pipe.json` exist; every other build uses `config/default.json`. Which commit each bisect build was compiled from was not checked against the binary; the "(same hash)" notes are measured, the commit names come from docs/HANDOFF.md.
+
+## Measurements
+2026-12-03, `tools/measure.py`, table `logs/bisect-20261203/table.tsv`, 0 pad attaches and 0 crash reports in all four runs. The "gameplay" scene is the attaché-case screen that the autopress opens over the first forest area (seen in the `*-game.png` screenshots), not free movement.
+
+| run | build | first frame s | title fps median | gameplay fps median | min | s below 5 fps | longest gap s | GPU % title/game |
+|---|---|---|---|---|---|---|---|---|
+| gfx11-run1 | build-gfx11 | 29 | 60.0 | 23.0 | 1 | 2 | 4 | 46/47 |
+| gfx12-run1 | build-gfx12 (not a true cold run) | 27 | 60.0 | 34.0 | 25 | 0 | 3 | 51/61 |
+| gfx11-run2 | build-gfx11 | 27 | 60.0 | 25.0 | 1 | 1 | 4 | 46/47 |
+| gfx12-run2 | build-gfx12 (run ended with status `timeout`, reason not checked) | 27 | 60.0 | 34.5 | 33 | 0 | 2 | 49/59 |
+
+Picture: `gfx12-run2-game.png` shows a thin dark horizontal line across the open case that `gfx11-run2-game.png` does not; not investigated.
 
 ## Stable history
 - 2026-12-03 build-gfx11 (tags `stable-20261203-build-gfx11`)
