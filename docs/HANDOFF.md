@@ -1,0 +1,69 @@
+# RE4 Remake (CUSA33388) on shadPS4 / macOS — handoff
+
+Rewritten 2026-12-03 23:12, updated 23:16. Approved plan: `/Users/zee/.claude/plans/rippling-conjuring-nautilus.md`. Investigation log and dead ends: `docs/history.md`. Performance plan: `docs/perf-plan.md`. Commands and debug switches: `docs/README.md`. Recurring problems: `docs/troubleshooting.md`.
+
+## Goal and priorities
+Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed, no crashes. Order: crash-free → speed → remaining graphics defects → higher quality.
+
+## Where things are
+- Project root `/Users/zee/Games/shadps4-re4/`: `docs/`, `logs/`, `tools/`, `patches/`, `config/`, `git/`, `build-*/`, launchers `play-re4.sh [--record|-r] [--force-pad] [build]` (default = `stable` symlink) and `run-re4.sh <build>`.
+- Game files `/Users/zee/Games/CUSA33388`. Per-game settings `~/Library/Application Support/shadPS4/custom_configs/CUSA33388.json`, overwritten before each launch by `tools/apply-config.sh <build>` from `config/<build>.json` (else `config/default.json`). `config/build-gfx11.json` has `pipeline_cache_enabled` false; gfx12 snapshots have it true.
+- Stable build: `stable` symlink → `build-gfx11`, recorded in `STABLE_BUILD.txt`; change with `tools/set-stable.sh <build>`. Promote only after Step 5 checks AND the user has played the build.
+- Source (TEMP folder, a reboot can wipe it): `/private/tmp/claude-501/-Users-zee-Hobby-ideas/6075ff1f-cbb9-49bf-a513-8d9aa040529c/scratchpad/`
+  - `src/shadPS4`, branch `re4-macos-work`: `cb35f641` gfx11 state (tags `re4-gfx11`, `stable-20261203-build-gfx11`) → `068be166` frame time → `ba5f6a52` pipelines → `4deec4cd` colour fix (tag `re4-gfx12`). Build dir `build/`.
+  - `src/shadPS4-gfx` (clone, build dir `build-gfx`, configure needs `-DENABLE_SYSTEM_VULKAN=ON`).
+  - `kk-build/wrapper-mr/externals/mesa`, branch `kk-re4-work`: `bab26a9d5d6` (tags `kk-gfx11`, `stable-20261203-build-gfx11`) → `a8dba7b18e4` (tag `kk-gfx12`). Build: `. env.sh; cmake --build build-mr` in `kk-build/`.
+  - `safety/` (copies of all three trees), `snap/*-orig/` (pre-edit originals).
+- Durable copies: `git/shadPS4.git` (bare mirror with the branch and tags), `git/mesa-kk-re4.bundle` (driver commits on top of Mesa MR !45585 head `2cb4da721f5`), `patches/*.patch`. If the scratchpad is gone, clone from `git/shadPS4.git`.
+- GitHub forks `zeescriptdev/shadPS4`, `/LibOrbisPkg`, `/ps4_cheats`; tag `re4-macos-v0.1.0`. Nothing newer is pushed.
+
+## Builds
+- `build-gfx11`: stable, last build the user played without a crash.
+- `build-gfx12`: gfx11 + four change sets merged (frame time, driver draw-count fix, colour fix, async pipelines). NOT verified; do not call it ready.
+- Single-change builds for bisecting: `build-gfx12-cpu` (frame time), `build-gfx12-drv` (gfx11 binary + new driver), `build-gfx12-gfx2` (colour fix), `build-gfx12-pipe` (async pipelines). `build-gfx12-gfx`, `-stats`, `-drvdbg` are diagnostics.
+- What each change set does: see `docs/history.md` and the patch files `gfx12-cpu.patch`, `kk-per-vertex-perf.patch`, `gfx12-gfx.patch`, `gfx12-pipe.patch`.
+
+## Tools
+- `tools/agent-run.sh <build> [max_s] [tag]`: the only allowed way for agents to launch the game. One game slot (`logs/.game-lock`), first-come queue, per-build settings, kill at timeout, early stop when `<run-dir>/.stop` exists, output in `logs/agent-runs/<stamp>-<tag>/`.
+- HOLD switch: while `logs/.game-hold` exists no test window opens. The user works on this Mac during client calls; ask before removing the hold.
+- `tools/measure.py <out-dir> <label> <build> [VAR=VAL…]`: one managed run (30 s title + 60 s gameplay, cap 240 s), two screenshots, one row in `<out-dir>/table.tsv`. Skips if the pad is in "Pro Controller" mode or another process uses more than 150% CPU.
+- `tools/pad-status.sh [minutes]`: pad identity and attach events from the system log (exit 2 = "Pro Controller" mode).
+- `tools/watch.sh`: one-screen status of game, builds, workers, slot, last run. Machine monitor: `http://127.0.0.1:9199/` (SSE at `/stream`).
+
+## Gamepad: what is proven
+- The pad is a "Cosmic Byte Ares Wired Controller". It attaches first as Nintendo "Pro Controller" (0x057e:0x2009) and normally settles as Xbox 360 (0x045e:0x028e). At 21:13 on 2026-12-03 it stayed "Pro Controller". Source: macOS log, `gamecontrollerd` "is a supported game controller".
+- In "Pro Controller" mode it re-attached about twice a second while the emulator ran (54 attaches 21:49:26–21:49:58, 458 at 21:57–22:00:50). That produced the crash `ASSERT(g != nullptr)` in `GameControllers::GetGamepadIndexFromJoystickId` (`src/input/controller.cpp:363`) and the pad landing on player 2.
+- All three of the user's `build-gfx12` launches overlapped that storm, so their slowness says nothing about gfx12.
+- Since 22:00:50 the pad is in Xbox 360 mode with no attach events.
+- NOT known: why the pad stayed in "Pro Controller" mode; why it re-attaches in that mode (inference: SDL's Switch driver; not confirmed); why it gave no input in the last `build-gfx11` run (ended 22:12) although it was in Xbox 360 mode on player 1.
+
+## Plan status (2026-12-03 23:12)
+- Step 1 (git, settings, stable): done. Project repo initialised 2026-12-03 (branch `main`, identity `zeescriptdev`, first commit tagged `stable-20261203-build-gfx11`); `BUILDS.md` written (checksums measured; commit of each bisect build not checked against its binary).
+- Step 2 (gamepad): 2b launch guard done. 2c in progress (23:15): Sonnet agent on branch `re4-gfx11c` (from `re4-gfx11`) in `src/shadPS4`, build dir `build-gfx11c`, log `src/build-gfx11c.log`. Scope widened from one file to three, because `GetGamepadIndexFromJoystickId` returns `u8` 255 for not-found and callers index with it: `src/input/controller.cpp`, `src/sdl_window.cpp` (~414, ~443), `src/input/input_handler.cpp` (~663, ~667) get "skip when not < 5" guards. Change is left uncommitted for review; no-pad launch check not run yet. NOT done: 2a, 2d, 2e.
+- Step 3 (is gfx12 slow?): the 23:05 job from the previous chat died at about 23:12 in the middle of `gfx12-run1` (no row written, hold not re-created; inference: killed when that chat ended). Only row: `gfx11-run1`: first frame 29 s, title 60.0 fps median, gameplay 23.0 fps median, min 1, 2 s below 5 fps, longest gap 4 s, GPU 46%/47%, 0 pad attaches. Rerun started 23:14 from the new chat as one background loop: `gfx12-run1`, `gfx11-run2`, `gfx12-run2`; it creates `logs/.game-hold` when it ends. Note: `gfx12-run1` is not a true cold run (the killed run already warmed caches for about 2.5 min).
+- Step 4 (bisect) only if Step 3 shows gfx12 warm slower than gfx11. Step 5 (ready checks) not started.
+
+## Next steps
+1. When the measurement loop ends: read `logs/bisect-20261203/table.tsv` and the `*-game.png` screenshots; decide Step 4 or skip.
+2. Review the `re4-gfx11c` diff (three files), then the no-pad launch check through `tools/agent-run.sh` (needs the hold off: ask the user). After that: commit in the emulator repo, tag, `BUILDS.md` row, project commit.
+3. User steps 2a (replug pad, `tools/pad-status.sh`, browser gamepad tester) and 2d (`SHADPS4_DBG_PAD=1 ./play-re4.sh --record build-gfx11c`, press buttons in the menu).
+4. `docs/README.md` and `docs/troubleshooting.md` were updated 23:15; still unknown there: driver restore commands from the bundle, meaning of several `SHADPS4_DBG_*` switches.
+
+## Who does the work (user's rules)
+- Fable plans, writes briefs, reviews diffs and results; no feature code, except something crucial.
+- Workers: non-Claude models through OmniRoute (`http://127.0.0.1:20128/v1`, OpenAI-compatible) driven by Codex CLI (`/Users/zee/.local/bin/codex exec`, model and endpoint given on the command line only). If OmniRoute becomes the bottleneck: Claude agents by the usual routing (Haiku mechanical, Sonnet implementation, Opus only for very complex work).
+- OmniRoute key: in `.env` in the project root (mode 600, git-ignored), variables `OMNIROUTE_API_KEY`, `OMNIROUTE_BASE_URL`. Load with `. ./.env`; never print it or put it in a log, doc, report or commit. Model list checked 23:00: 992 models; non-Claude candidates include `cinf/gpt-5.5`, `cinf/gpt-5.6-sol`, `cinf/glm-5.2`, `cinf/kimi-k3`, `cinf/deepseek-v4-pro`, `cinf/gemini-3.1-pro`, groups `cx/`, `codex/`. Pilot 2026-12-03 23:12: no non-Claude route answered (`cinf/*` 402 insufficient wallet balance then 429 cooldown; `cx/*`, `codex/*` 429 cooldown about 24 min; `cxa/*` 503 not configured; `gemini/gemini-3.1-pro` 400). Working Codex overrides and details: `docs/troubleshooting.md`. Until a route answers, workers are Claude agents (Sonnet).
+- Do not change OmniRoute, Codex or Claude settings. Workers may not commit, push, work outside the project and scratch folders, or launch the game other than through `tools/agent-run.sh`; review each worker's change from `git diff`.
+- Every brief says: be quick, and do not hallucinate. Check running work every 5 minutes from real state (`tools/watch.sh`); no log growth for 10 minutes → stop it, then fix or report. Every command has a timeout. Game tests short and scripted; no video; worker reports at most 40 lines in a file.
+
+## Rules agreed with the user
+- Nothing is called ready before it is verified by a real run. One change at a time.
+- Local commits only as listed in the plan: one-line message, identity `zeescriptdev`, no `Co-Authored-By`, no attribution footer. No push to GitHub and no upstream PR without a separate go-ahead.
+- No comments in code. Never lldb (it wedges Rosetta); use `sample`. Use `/bin/ls` and `/bin/cat` (aliases can hang).
+- A test run that ends "exited" early may have been closed by the user: not a crash.
+
+## Open items after this round
+- Speed: the emulator ends rendering before every guest dispatch (`vk_rasterizer.cpp:459/505`, about 850 per frame); `HashBackingMemory` about 3.4 ms/frame; compute pipelines still compiled synchronously; `SHADPS4_PIPE_WAIT_US` untuned. The GPU thread is the CPU bottleneck and runs under Rosetta.
+- Graphics: yellow-green ground blobs, flat grey water, hair dither, floating stone blocks in `logs/gfxd/after-1.png`, one black screenshot in a pipe run, haze/speckle in the driver agent's screenshot.
+- Hardening: `Serialization::Reader` (`src/common/serdes.h`) aborts on a corrupt pipeline-cache blob; periodic cache save runs on the GPU thread.
+- Not started: report the Mesa MR bug and fixes upstream, real SxLock race, DLC, firmware modules and fonts.

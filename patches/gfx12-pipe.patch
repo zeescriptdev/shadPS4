@@ -1,0 +1,1243 @@
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "video_core/dbg_prof.h"
+ #include <algorithm>
++#include <chrono>
+ #include <fstream>
+ #include <filesystem>
+ #include <cstdlib>
+@@ -402,23 +403,282 @@
+         .fast_shader_math = EmulatorSettings.IsFastShaderMath(),
+         .support_bda = instance_.IsBufferDeviceAddressSupported(),
+     };
+-    WarmUp();
+-
+-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
++    const auto initial_data = LoadVkPipelineCacheData();
++    const vk::PipelineCacheCreateInfo cache_info = {
++        .initialDataSize = initial_data.size(),
++        .pInitialData = initial_data.empty() ? nullptr : initial_data.data(),
++    };
++    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_info);
+     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+                vk::to_string(cache_result));
+     pipeline_cache = std::move(cache);
++
++    u32 num_workers = 4;
++    if (const char* env = std::getenv("SHADPS4_PIPE_WORKERS")) {
++        num_workers = static_cast<u32>(std::clamp(std::atoi(env), 0, 16));
++    }
++    if (const char* env = std::getenv("SHADPS4_PIPE_WAIT_US")) {
++        pipe_wait_per_frame_ns = static_cast<s64>(std::max(0, std::atoi(env))) * 1000;
++    }
++    if (num_workers != 0) {
++        compiler = std::make_unique<PipelineCompiler>(num_workers);
++    }
++    LOG_INFO(Render_Vulkan, "Pipeline compiler workers: {}, per-frame wait budget {} us",
++             num_workers, pipe_wait_per_frame_ns / 1000);
++    WarmUp();
+ }
+ 
+-PipelineCache::~PipelineCache() = default;
++PipelineCache::~PipelineCache() {
++    if (compiler) {
++        compiler->Shutdown();
++    }
++    SaveVkPipelineCacheData();
++}
++
++static std::filesystem::path VkPipelineCachePath() {
++    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "vk_pipeline_cache.bin";
++}
++
++namespace {
++constexpr u32 VkCacheMagic = 0x43504b56;
++constexpr u32 VkCacheVersion = 1;
++struct VkCacheHeader {
++    u32 magic;
++    u32 version;
++    u64 payload_size;
++    u64 payload_hash;
++    u8 pipeline_cache_uuid[VK_UUID_SIZE];
++    u32 vendor_id;
++    u32 device_id;
++    u32 driver_version;
++    u32 reserved;
++};
++} // namespace
++
++std::vector<u8> PipelineCache::LoadVkPipelineCacheData() {
++    if (std::getenv("SHADPS4_PIPE_NO_VKCACHE")) {
++        return {};
++    }
++    try {
++        const auto path = VkPipelineCachePath();
++        std::error_code ec;
++        if (!std::filesystem::exists(path, ec)) {
++            LOG_INFO(Render_Vulkan, "VkPipelineCache: no saved data");
++            return {};
++        }
++        const auto file_size = std::filesystem::file_size(path, ec);
++        if (ec || file_size < sizeof(VkCacheHeader) || file_size > (1ull << 31)) {
++            LOG_WARNING(Render_Vulkan, "VkPipelineCache: saved file has bad size, ignoring");
++            return {};
++        }
++        std::ifstream in(path, std::ios::binary);
++        std::vector<u8> blob(file_size);
++        if (!in.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(file_size))) {
++            LOG_WARNING(Render_Vulkan, "VkPipelineCache: short read, ignoring");
++            return {};
++        }
++        VkCacheHeader header{};
++        std::memcpy(&header, blob.data(), sizeof(header));
++        const auto props = instance.GetPhysicalDevice().getProperties();
++        if (header.magic != VkCacheMagic || header.version != VkCacheVersion ||
++            header.payload_size != file_size - sizeof(VkCacheHeader)) {
++            LOG_WARNING(Render_Vulkan, "VkPipelineCache: wrong magic, version or size, ignoring");
++            return {};
++        }
++        if (header.vendor_id != props.vendorID || header.device_id != props.deviceID ||
++            header.driver_version != props.driverVersion ||
++            std::memcmp(header.pipeline_cache_uuid, props.pipelineCacheUUID.data(),
++                        VK_UUID_SIZE) != 0) {
++            LOG_WARNING(Render_Vulkan, "VkPipelineCache: saved for another device or driver, ignoring");
++            return {};
++        }
++        std::vector<u8> payload(blob.begin() + sizeof(VkCacheHeader), blob.end());
++        if (XXH3_64bits(payload.data(), payload.size()) != header.payload_hash) {
++            LOG_WARNING(Render_Vulkan, "VkPipelineCache: checksum mismatch, ignoring");
++            return {};
++        }
++        LOG_INFO(Render_Vulkan, "VkPipelineCache: loaded {} bytes", payload.size());
++        if (PipeStats::Enabled()) {
++            LOG_WARNING(Render_Vulkan, "DBG pipe vkcache loaded {} bytes", payload.size());
++        }
++        return payload;
++    } catch (...) {
++        LOG_WARNING(Render_Vulkan, "VkPipelineCache: exception while loading, ignoring");
++        return {};
++    }
++}
+ 
++void PipelineCache::SaveVkPipelineCacheData() {
++    if (!pipeline_cache || std::getenv("SHADPS4_PIPE_NO_VKCACHE")) {
++        return;
++    }
++    try {
++        const auto start = std::chrono::steady_clock::now();
++        auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
++        if (result != vk::Result::eSuccess || data.empty()) {
++            LOG_WARNING(Render_Vulkan, "VkPipelineCache: could not get data ({})",
++                        vk::to_string(result));
++            return;
++        }
++        const auto props = instance.GetPhysicalDevice().getProperties();
++        VkCacheHeader header{};
++        header.magic = VkCacheMagic;
++        header.version = VkCacheVersion;
++        header.payload_size = data.size();
++        header.payload_hash = XXH3_64bits(data.data(), data.size());
++        std::memcpy(header.pipeline_cache_uuid, props.pipelineCacheUUID.data(), VK_UUID_SIZE);
++        header.vendor_id = props.vendorID;
++        header.device_id = props.deviceID;
++        header.driver_version = props.driverVersion;
++        const auto path = VkPipelineCachePath();
++        auto tmp = path;
++        tmp += ".tmp";
++        std::error_code ec;
++        std::filesystem::create_directories(path.parent_path(), ec);
++        {
++            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++            out.write(reinterpret_cast<const char*>(&header), sizeof(header));
++            out.write(reinterpret_cast<const char*>(data.data()),
++                      static_cast<std::streamsize>(data.size()));
++            if (!out) {
++                LOG_WARNING(Render_Vulkan, "VkPipelineCache: write failed");
++                return;
++            }
++        }
++        std::filesystem::rename(tmp, path, ec);
++        if (ec) {
++            LOG_WARNING(Render_Vulkan, "VkPipelineCache: rename failed");
++            return;
++        }
++        vk_cache_saved_pipelines = PipeStats::Get().created.load();
++        const auto save_ms =
++            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
++                .count();
++        LOG_INFO(Render_Vulkan, "VkPipelineCache: saved {} bytes in {:.0f} ms", data.size(),
++                 save_ms);
++        if (PipeStats::Enabled()) {
++            LOG_WARNING(Render_Vulkan, "DBG pipe vkcache saved {} bytes in {:.0f} ms", data.size(),
++                        save_ms);
++        }
++    } catch (...) {
++        LOG_WARNING(Render_Vulkan, "VkPipelineCache: exception while saving");
++    }
++}
++
++void PipelineCache::MaybeSaveVkPipelineCache() {
++    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (vk_cache_last_save_s == 0) {
++        vk_cache_last_save_s = now;
++        return;
++    }
++    if (now - vk_cache_last_save_s < 30) {
++        return;
++    }
++    vk_cache_last_save_s = now;
++    if (PipeStats::Get().created.load() != vk_cache_saved_pipelines && (!compiler || compiler->Pending() == 0)) {
++        SaveVkPipelineCacheData();
++    }
++}
++
++void PipelineCache::ProcessFinishedPipelines() {
++    if (!compiler || !compiler->HasFinished()) {
++        return;
++    }
++    finished_jobs.clear();
++    compiler->DrainFinished(finished_jobs);
++    auto& stats = PipeStats::Get();
++    for (auto& job : finished_jobs) {
++        stats.create_ns += job->create_ns;
++        if (job->result == vk::Result::eSuccess) {
++            ++stats.created;
++        } else {
++            ++stats.failed;
++        }
++        if (PipeStats::Enabled()) {
++            LOG_WARNING(Render_Vulkan,
++                        "DBG pipe done {:#x} create_ms={:.1f} queue_ms={:.1f} result={}", job->hash,
++                        job->create_ns / 1e6, job->queue_ns / 1e6, vk::to_string(job->result));
++        }
++        job->owner->OnCreated(std::move(job->pipeline), job->result, job->debug_name);
++        if (job->result == vk::Result::eSuccess && job->register_data) {
++            RegisterPipelineData(job->key, job->hash, job->sdata);
++        }
++    }
++    finished_jobs.clear();
++}
++
++bool PipelineCache::ShouldWaitForPipeline(const GraphicsPipelineKey& key) {
++    if (pipe_wait_per_frame_ns <= 0) {
++        return false;
++    }
++    const bool depth_only = key.num_color_attachments == 0 &&
++                            key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid;
++    const bool rect = key.prim_type == AmdGpu::PrimitiveType::RectList;
++    return depth_only || rect;
++}
++
++void PipelineCache::PipeStatsTick() {
++    if (!PipeStats::Enabled()) {
++        return;
++    }
++    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    if (pipe_stats_last_ns == 0) {
++        pipe_stats_last_ns = now;
++        return;
++    }
++    if (now - pipe_stats_last_ns < 1000000000) {
++        return;
++    }
++    auto& s = PipeStats::Get();
++    const u64 created = s.created.load(), failed = s.failed.load(), hits = s.hits.load(),
++              misses = s.misses.load(), skipped = s.skipped_draws.load(),
++              translate = s.translate_ns.load(), layout = s.layout_ns.load(),
++              create = s.create_ns.load(), waited = s.waited_ns.load(),
++              compute = s.compute_ns.load(), compute_created = s.compute_created.load();
++    LOG_WARNING(Render_Vulkan,
++                "DBG pipe: gfx_created={} failed={} hits={} misses={} skipped_draws={} "
++                "translate_ms={:.0f} layout_ms={:.0f} create_ms={:.0f} waited_ms={:.0f} "
++                "compute_created={} compute_ms={:.0f} queue_depth={} total_gfx={} dt={:.2f}s",
++                created - pipe_last_created, failed - pipe_last_failed, hits - pipe_last_hits,
++                misses - pipe_last_misses, skipped - pipe_last_skipped,
++                (translate - pipe_last_translate_ns) / 1e6, (layout - pipe_last_layout_ns) / 1e6,
++                (create - pipe_last_create_ns) / 1e6, (waited - pipe_last_waited_ns) / 1e6,
++                compute_created - pipe_last_compute_created, (compute - pipe_last_compute_ns) / 1e6,
++                compiler ? compiler->Pending() : 0u, graphics_pipelines.size(),
++                (now - pipe_stats_last_ns) / 1e9);
++    pipe_last_created = created;
++    pipe_last_failed = failed;
++    pipe_last_hits = hits;
++    pipe_last_misses = misses;
++    pipe_last_skipped = skipped;
++    pipe_last_translate_ns = translate;
++    pipe_last_layout_ns = layout;
++    pipe_last_create_ns = create;
++    pipe_last_waited_ns = waited;
++    pipe_last_compute_ns = compute;
++    pipe_last_compute_created = compute_created;
++    pipe_stats_last_ns = now;
++}
++
+ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
+     draw_indirect_params = params;
++    ProcessFinishedPipelines();
++    PipeStatsTick();
++    MaybeSaveVkPipelineCache();
+     if (!RefreshGraphicsKey()) {
+         return nullptr;
+     }
++    auto& stats = PipeStats::Get();
+     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
++    if (!is_new) {
++        ++stats.hits;
++    }
+     if (is_new) {
++        ++stats.misses;
+         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
+         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+         if (std::getenv("SHADPS4_DBG_SHADER_ID")) {
+@@ -435,9 +695,14 @@
+         GraphicsPipeline::SerializationSupport sdata{};
+         it.value() = std::make_unique<GraphicsPipeline>(
+             instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
+-            runtime_infos, fetch_shader, modules, sdata, false);
++            runtime_infos, fetch_shader, modules, sdata, false, compiler.get(), pipeline_hash);
+ 
+-        RegisterPipelineData(graphics_key, pipeline_hash, sdata);
++        if (it->second->IsReady() && !it->second->IsFailed()) {
++            ++stats.created;
++            RegisterPipelineData(graphics_key, pipeline_hash, sdata);
++        } else if (it->second->IsFailed()) {
++            ++stats.failed;
++        }
+         ++num_new_pipelines;
+ 
+         if (EmulatorSettings.IsShaderCollect()) {
+@@ -449,10 +714,35 @@
+             }
+         }
+     }
+-    return it->second.get();
++    GraphicsPipeline* pipeline = it->second.get();
++    if (!pipeline->IsReady() && ShouldWaitForPipeline(graphics_key)) {
++        if (pipe_wait_frame != frame_counter) {
++            pipe_wait_frame = frame_counter;
++            pipe_wait_budget_ns = pipe_wait_per_frame_ns;
++        }
++        if (pipe_wait_budget_ns > 0) {
++            const auto wait_start = std::chrono::steady_clock::now();
++            compiler->WaitFor(pipeline, pipe_wait_budget_ns);
++            const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                    std::chrono::steady_clock::now() - wait_start)
++                                    .count();
++            pipe_wait_budget_ns -= waited;
++            stats.waited_ns += static_cast<u64>(waited);
++            ProcessFinishedPipelines();
++        }
++    }
++    if (!pipeline->IsReady()) {
++        ++stats.skipped_draws;
++        return nullptr;
++    }
++    if (pipeline->IsFailed()) {
++        return nullptr;
++    }
++    return pipeline;
+ }
+ 
+ const ComputePipeline* PipelineCache::GetComputePipeline() {
++    PipeStatsTick();
+     if (!RefreshComputeKey()) {
+         return nullptr;
+     }
+@@ -463,9 +753,15 @@
+ 
+         DebugCapturePipeline(true);
+         ComputePipeline::SerializationSupport sdata{};
++        const auto compute_start = std::chrono::steady_clock::now();
+         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+                                                        *pipeline_cache, compute_key, *infos[0],
+                                                        modules[0], sdata, false);
++        PipeStats::Get().compute_ns += static_cast<u64>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - compute_start)
++                .count());
++        ++PipeStats::Get().compute_created;
+         RegisterPipelineData(compute_key, sdata);
+         ++num_new_pipelines;
+ 
+@@ -474,6 +770,9 @@
+             module_related_pipelines[m].emplace_back(compute_key);
+         }
+     }
++    if (!it->second->Resolve()) {
++        return nullptr;
++    }
+     return it->second.get();
+ }
+ 
+@@ -812,12 +1111,18 @@
+                                               Shader::Backend::Bindings& binding) {
+     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
+              perm_idx != 0 ? "(permutation)" : "");
++    const auto translate_start = std::chrono::steady_clock::now();
+     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+ 
+     InitializeDescriptorReader(info);
+     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
++    if (PipeStats::Enabled()) {
++        LOG_WARNING(Render_Vulkan, "DBG spv {} {:#x} perm={} words={} xxh3={:#x}", info.hw_stage,
++                    info.pgm_hash, perm_idx, spv.size(),
++                    XXH3_64bits(spv.data(), spv.size() * sizeof(u32)));
++    }
+ 
+     vk::ShaderModule module;
+     static const bool dbg_capture = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
+@@ -842,6 +1147,10 @@
+         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
+                                  patch ? *patch : std::span<const u32>{}, is_patched);
+     }
++    PipeStats::Get().translate_ns += static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - translate_start)
++            .count());
+     return module;
+ }
+ 
+@@ -919,6 +1228,10 @@
+ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
+                                                              std::span<const u32> spv_code) {
+     std::optional<vk::ShaderModule> new_module{};
++    if (compiler) {
++        compiler->WaitIdle();
++        ProcessFinishedPipelines();
++    }
+     for (const auto& [_, program] : program_cache) {
+         for (auto& m : program->modules) {
+             if (m.module == module) {
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -13,6 +13,7 @@
+ #include "shader_recompiler/specialization.h"
+ #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
++#include "video_core/renderer_vulkan/vk_pipeline_compiler.h"
+ #include "video_core/renderer_vulkan/vk_resource_pool.h"
+ #include "vulkan/vulkan.hpp"
+ 
+@@ -138,6 +139,13 @@
+     std::map<u64, std::vector<u32>> dbg_spv;
+     void DebugCapturePipeline(bool is_compute);
+ 
++    std::vector<u8> LoadVkPipelineCacheData();
++    void SaveVkPipelineCacheData();
++    void MaybeSaveVkPipelineCache();
++    void ProcessFinishedPipelines();
++    bool ShouldWaitForPipeline(const GraphicsPipelineKey& key);
++    void PipeStatsTick();
++
+     bool RefreshGraphicsKey();
+     bool RefreshGraphicsStages();
+     bool RefreshComputeKey();
+@@ -176,6 +184,25 @@
+     GraphicsPipelineKey graphics_key{};
+     ComputePipelineKey compute_key{};
+     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
++    std::unique_ptr<PipelineCompiler> compiler;
++    std::vector<std::unique_ptr<GraphicsCreateJob>> finished_jobs;
++    s64 vk_cache_last_save_s{};
++    u64 vk_cache_saved_pipelines{};
++    s64 pipe_wait_budget_ns{};
++    u64 pipe_wait_frame{~0ull};
++    s64 pipe_wait_per_frame_ns{};
++    s64 pipe_stats_last_ns{};
++    u64 pipe_last_created{};
++    u64 pipe_last_failed{};
++    u64 pipe_last_hits{};
++    u64 pipe_last_misses{};
++    u64 pipe_last_skipped{};
++    u64 pipe_last_translate_ns{};
++    u64 pipe_last_layout_ns{};
++    u64 pipe_last_create_ns{};
++    u64 pipe_last_waited_ns{};
++    u64 pipe_last_compute_ns{};
++    u64 pipe_last_compute_created{};
+ 
+     // Only if Config::collectShadersForDebug()
+     tsl::robin_map<vk::ShaderModule,
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <utility>
+ #include <boost/container/small_vector.hpp>
+ 
+@@ -15,6 +16,7 @@
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_pipeline_compiler.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ 
+@@ -37,8 +39,16 @@
+     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
+     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+     const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
+-    SerializationSupport& sdata, bool preloading)
++    SerializationSupport& sdata, bool preloading, PipelineCompiler* compiler, u64 hash)
+     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
++    const auto layout_start = std::chrono::steady_clock::now();
++    auto job = std::make_unique<GraphicsCreateJob>();
++    job->device = instance.GetDevice();
++    job->cache = pipeline_cache;
++    job->owner = this;
++    job->hash = hash;
++    job->key = key_;
++    job->register_data = !preloading;
+     if (fetch_shader_) {
+         fetch_shader = *fetch_shader_;
+     }
+@@ -80,31 +90,40 @@
+         }
+     }
+ 
+-    const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
+-        .vertexBindingDivisorCount = static_cast<u32>(sdata.divisors.size()),
+-        .pVertexBindingDivisors = sdata.divisors.data(),
++    job->vertex_attributes = sdata.vertex_attributes;
++    job->vertex_bindings = sdata.vertex_bindings;
++    job->divisors = sdata.divisors;
++
++    auto& divisor_state = job->divisor_state;
++    divisor_state = {
++        .vertexBindingDivisorCount = static_cast<u32>(job->divisors.size()),
++        .pVertexBindingDivisors = job->divisors.data(),
+     };
+ 
+-    const vk::PipelineVertexInputStateCreateInfo vertex_input_info = {
+-        .pNext = sdata.divisors.empty() ? nullptr : &divisor_state,
+-        .vertexBindingDescriptionCount = static_cast<u32>(sdata.vertex_bindings.size()),
+-        .pVertexBindingDescriptions = sdata.vertex_bindings.data(),
+-        .vertexAttributeDescriptionCount = static_cast<u32>(sdata.vertex_attributes.size()),
+-        .pVertexAttributeDescriptions = sdata.vertex_attributes.data(),
++    auto& vertex_input_info = job->vertex_input_info;
++    vertex_input_info = {
++        .pNext = job->divisors.empty() ? nullptr : &divisor_state,
++        .vertexBindingDescriptionCount = static_cast<u32>(job->vertex_bindings.size()),
++        .pVertexBindingDescriptions = job->vertex_bindings.data(),
++        .vertexAttributeDescriptionCount = static_cast<u32>(job->vertex_attributes.size()),
++        .pVertexAttributeDescriptions = job->vertex_attributes.data(),
+     };
+ 
+     const auto topology = LiverpoolToVK::PrimitiveType(key.prim_type);
+-    const vk::PipelineInputAssemblyStateCreateInfo input_assembly = {
++    auto& input_assembly = job->input_assembly;
++    input_assembly = {
+         .topology = topology,
+     };
+ 
+     const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
+     const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList;
+-    const vk::PipelineTessellationStateCreateInfo tessellation_state = {
++    auto& tessellation_state = job->tessellation_state;
++    tessellation_state = {
+         .patchControlPoints = is_rect_list ? 3U : (is_quad_list ? 4U : key.patch_control_points),
+     };
+ 
+-    vk::StructureChain raster_chain = {
++    auto& raster_chain = job->raster_chain;
++    raster_chain = vk::StructureChain{
+         vk::PipelineRasterizationStateCreateInfo{
+             .depthClampEnable = key.depth_clamp_enable &&
+                                 (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()),
+@@ -139,16 +158,22 @@
+         };
+     }
+     sdata.multisampling.pSampleMask = &key.sample_mask;
++    job->sample_mask = key.sample_mask;
++    job->multisampling = sdata.multisampling;
++    job->multisampling.pSampleMask = &job->sample_mask;
+ 
+-    const vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control = {
++    auto& clip_control = job->clip_control;
++    clip_control = {
+         .negativeOneToOne = key.clip_space == AmdGpu::ClipSpace::MinusWToW,
+     };
+ 
+-    const vk::PipelineViewportStateCreateInfo viewport_info = {
++    auto& viewport_info = job->viewport_info;
++    viewport_info = {
+         .pNext = instance.IsDepthClipControlSupported() ? &clip_control : nullptr,
+     };
+ 
+-    boost::container::static_vector<vk::DynamicState, 32> dynamic_states = {
++    auto& dynamic_states = job->dynamic_states;
++    dynamic_states = {
+         vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
+         vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
+         vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
+@@ -169,17 +194,17 @@
+     }
+     if (instance.IsVertexInputDynamicState()) {
+         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
+-    } else if (!sdata.vertex_bindings.empty()) {
++    } else if (!job->vertex_bindings.empty()) {
+         dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
+     }
+ 
+-    const vk::PipelineDynamicStateCreateInfo dynamic_info = {
++    auto& dynamic_info = job->dynamic_info;
++    dynamic_info = {
+         .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+         .pDynamicStates = dynamic_states.data(),
+     };
+ 
+-    boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
+-        shader_stages;
++    auto& shader_stages = job->shader_stages;
+     auto stage = u32(Shader::SwStage::Vertex);
+     if (infos[stage]) {
+         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+@@ -254,7 +279,8 @@
+         });
+     }
+ 
+-    const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
++    auto& subgroup_size_ci = job->subgroup_size_ci;
++    subgroup_size_ci = {
+         .requiredSubgroupSize = 64,
+     };
+     for (auto& stage : shader_stages) {
+@@ -264,7 +290,7 @@
+     const auto depth_format =
+         instance.GetSupportedFormat(LiverpoolToVK::DepthFormat(key.z_format, key.stencil_format),
+                                     vk::FormatFeatureFlagBits2::eDepthStencilAttachment);
+-    std::array<vk::Format, Shader::IR::NumRenderTargets> color_formats;
++    auto& color_formats = job->color_formats;
+     for (s32 i = 0; i < key.num_color_attachments; ++i) {
+         const auto& col_buf = key.color_buffers[i];
+         const auto format = LiverpoolToVK::SurfaceFormat(AmdGpu::DataFormat(col_buf.data_format),
+@@ -280,19 +306,21 @@
+         color_formats[i] = color_format;
+     }
+ 
+-    std::array<vk::SampleCountFlagBits, AmdGpu::NUM_COLOR_BUFFERS> color_samples;
++    auto& color_samples = job->color_samples;
+     std::ranges::transform(key.color_samples, color_samples.begin(), [&instance](u8 num_samples) {
+         return num_samples ? LiverpoolToVK::NumSamples(num_samples, instance.GetColorSampleCounts())
+                            : vk::SampleCountFlagBits::e1;
+     });
+-    const vk::AttachmentSampleCountInfoAMD mixed_samples = {
++    auto& mixed_samples = job->mixed_samples;
++    mixed_samples = {
+         .colorAttachmentCount = key.num_color_attachments,
+         .pColorAttachmentSamples = color_samples.data(),
+         .depthStencilAttachmentSamples =
+             LiverpoolToVK::NumSamples(key.depth_samples, instance.GetDepthSampleCounts()),
+     };
+ 
+-    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
++    auto& pipeline_rendering_ci = job->pipeline_rendering_ci;
++    pipeline_rendering_ci = {
+         .pNext = instance.IsMixedDepthSamplesSupported() ? &mixed_samples : nullptr,
+         .colorAttachmentCount = key.num_color_attachments,
+         .pColorAttachmentFormats = color_formats.data(),
+@@ -304,7 +332,7 @@
+                                        : vk::Format::eUndefined,
+     };
+ 
+-    std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
++    auto& attachments = job->attachments;
+     for (u32 i = 0; i < key.num_color_attachments; i++) {
+         const auto& control = key.blend_controls[i];
+ 
+@@ -394,7 +422,8 @@
+         }
+     }
+ 
+-    const vk::PipelineColorBlendStateCreateInfo color_blending = {
++    auto& color_blending = job->color_blending;
++    color_blending = {
+         .logicOpEnable =
+             instance.IsLogicOpSupported() && key.logic_op != AmdGpu::ColorControl::LogicOp::Copy,
+         .logicOp = LiverpoolToVK::LogicOp(key.logic_op),
+@@ -405,9 +434,11 @@
+ 
+     // Required by spec unless VK_EXT_extended_dynamic_state3 is supported.
+     // In practice, we use dynamic state for all of it.
+-    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
++    auto& depth_stencil_info = job->depth_stencil_info;
++    depth_stencil_info = {};
+ 
+-    const vk::GraphicsPipelineCreateInfo pipeline_info = {
++    auto& pipeline_info = job->pipeline_info;
++    pipeline_info = {
+         .pNext = &pipeline_rendering_ci,
+         .stageCount = static_cast<u32>(shader_stages.size()),
+         .pStages = shader_stages.data(),
+@@ -416,7 +447,7 @@
+         .pTessellationState = &tessellation_state,
+         .pViewportState = &viewport_info,
+         .pRasterizationState = &raster_chain.get(),
+-        .pMultisampleState = &sdata.multisampling,
++        .pMultisampleState = &job->multisampling,
+         .pDepthStencilState =
+             !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
+         .pColorBlendState = &color_blending,
+@@ -424,14 +455,38 @@
+         .layout = *pipeline_layout,
+     };
+ 
+-    auto [pipeline_result, pipe] =
+-        device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
+-               vk::to_string(pipeline_result));
+-    pipeline = std::move(pipe);
+-    SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
++    job->sdata = sdata;
++    job->debug_name = debug_str;
++    const auto layout_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                               std::chrono::steady_clock::now() - layout_start)
++                               .count();
++    PipeStats::Get().layout_ns += static_cast<u64>(layout_ns);
++
++    if (compiler && compiler->NumWorkers() != 0) {
++        pending_job = job.get();
++        compiler->Enqueue(std::move(job));
++        return;
++    }
++    job->Run();
++    PipeStats::Get().create_ns += job->create_ns;
++    OnCreated(std::move(job->pipeline), job->result, debug_str);
+ }
+ 
++void GraphicsPipeline::OnCreated(vk::UniquePipeline&& created, vk::Result result,
++                                 const std::string& debug_name) {
++    pending_job = nullptr;
++    if (result != vk::Result::eSuccess) {
++        failed = true;
++        ready = true;
++        LOG_ERROR(Render_Vulkan, "Failed to create graphics pipeline {}: {}", debug_name,
++                  vk::to_string(result));
++        return;
++    }
++    pipeline = std::move(created);
++    SetObjectName(instance.GetDevice(), *pipeline, "Graphics Pipeline {}", debug_name);
++    ready = true;
++}
++
+ GraphicsPipeline::~GraphicsPipeline() = default;
+ 
+ template <typename Attribute, typename Binding>
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -25,6 +25,8 @@
+ class Instance;
+ class Scheduler;
+ class DescriptorHeap;
++class PipelineCompiler;
++struct GraphicsCreateJob;
+ 
+ template <typename T>
+ using VertexInputs = boost::container::static_vector<T, MaxVertexBufferCount>;
+@@ -98,9 +100,20 @@
+                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+                      const Shader::Gcn::FetchShaderData* fetch_shader,
+                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
+-                     bool preloading);
++                     bool preloading, PipelineCompiler* compiler = nullptr, u64 hash = 0);
+     ~GraphicsPipeline();
+ 
++    [[nodiscard]] bool IsReady() const noexcept {
++        return ready;
++    }
++
++    [[nodiscard]] bool IsFailed() const noexcept {
++        return failed;
++    }
++
++    void OnCreated(vk::UniquePipeline&& created, vk::Result result,
++                   const std::string& debug_name);
++
+     const Shader::Gcn::FetchShaderData& GetFetchShader() const noexcept {
+         return fetch_shader;
+     }
+@@ -122,6 +135,9 @@
+ private:
+     GraphicsPipelineKey key;
+     Shader::Gcn::FetchShaderData fetch_shader{};
++    GraphicsCreateJob* pending_job{};
++    bool ready{};
++    bool failed{};
+ };
+ 
+ struct ClipDistanceShaderKey {
+--- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -9,6 +9,7 @@
+ #include "shader_recompiler/info.h"
+ #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_pipeline_compiler.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ 
+ namespace Vulkan {
+@@ -17,7 +18,8 @@
+                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
+                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
+                                  const Shader::Info& info_, vk::ShaderModule module,
+-                                 SerializationSupport& sdata, bool preloading /*=false*/)
++                                 SerializationSupport& sdata, bool preloading /*=false*/,
++                                 PipelineCompiler* compiler /*=nullptr*/)
+     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache, true},
+       compute_key{compute_key_} {
+     auto& info = stages[int(Shader::SwStage::Compute)];
+@@ -127,6 +129,29 @@
+         .stage = shader_ci,
+         .layout = *pipeline_layout,
+     };
++    if (preloading && compiler && compiler->NumWorkers() != 0) {
++        struct Data {
++            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup;
++            vk::ComputePipelineCreateInfo info;
++        };
++        auto data = std::make_shared<Data>();
++        data->subgroup = subgroup_size_ci;
++        data->info = compute_pipeline_ci;
++        data->info.stage.pNext = instance.IsSubgroupSize64Supported() ? &data->subgroup : nullptr;
++        slot = std::make_shared<AsyncPipelineSlot>();
++        resolved = false;
++        compiler->EnqueueTask([slot = slot, data, device, cache = pipeline_cache] {
++            auto [r, p] = device.createComputePipelineUnique(cache, data->info);
++            std::scoped_lock lock{slot->mutex};
++            slot->result = r;
++            if (r == vk::Result::eSuccess) {
++                slot->pipeline = std::move(p);
++            }
++            slot->done = true;
++            slot->cv.notify_all();
++        });
++        return;
++    }
+     auto [pipeline_result, pipe] =
+         instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
+@@ -135,6 +160,29 @@
+     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+ }
+ 
++bool ComputePipeline::Resolve() {
++    if (resolved) {
++        return !failed;
++    }
++    {
++        std::unique_lock lock{slot->mutex};
++        slot->cv.wait(lock, [&] { return slot->done; });
++        if (slot->result == vk::Result::eSuccess) {
++            pipeline = std::move(slot->pipeline);
++        } else {
++            failed = true;
++            LOG_ERROR(Render_Vulkan, "Failed to create preloaded compute pipeline: {}",
++                      vk::to_string(slot->result));
++        }
++    }
++    slot.reset();
++    resolved = true;
++    if (!failed) {
++        SetObjectName(instance.GetDevice(), *pipeline, "Compute Pipeline (preloaded)");
++    }
++    return !failed;
++}
++
+ ComputePipeline::~ComputePipeline() = default;
+ 
+ } // namespace Vulkan
+--- a/src/video_core/renderer_vulkan/vk_compute_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.h
+@@ -20,6 +20,8 @@
+ class Instance;
+ class Scheduler;
+ class DescriptorHeap;
++class PipelineCompiler;
++struct AsyncPipelineSlot;
+ 
+ struct ComputePipelineKey {
+     size_t value;
+@@ -47,11 +49,17 @@
+     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
+                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
+                     ComputePipelineKey compute_key, const Shader::Info& info,
+-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
++                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
++                    PipelineCompiler* compiler = nullptr);
+     ~ComputePipeline();
+ 
++    bool Resolve();
++
+ private:
+     ComputePipelineKey compute_key;
++    std::shared_ptr<AsyncPipelineSlot> slot;
++    bool resolved{true};
++    bool failed{};
+ };
+ 
+ } // namespace Vulkan
+--- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <chrono>
+ #include "common/serdes.h"
+ #include "core/emulator_settings.h"
+ #include "shader_recompiler/frontend/fetch_shader.h"
+@@ -161,7 +162,7 @@
+ 
+     it.value() =
+         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
+-                                          compute_key, *infos[0], modules[0], sdata, true);
++                                          compute_key, *infos[0], modules[0], sdata, true, compiler.get());
+ 
+     infos.fill(nullptr);
+     modules.fill(nullptr);
+@@ -236,7 +237,7 @@
+ 
+     it.value() = std::make_unique<GraphicsPipeline>(
+         instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
+-        runtime_infos, fetch_shader, modules, sdata, true);
++        runtime_infos, fetch_shader, modules, sdata, true, compiler.get(), 0);
+ 
+     infos.fill(nullptr);
+     modules.fill(nullptr);
+@@ -305,6 +306,7 @@
+     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
+         return;
+     }
++    const auto warmup_start = std::chrono::steady_clock::now();
+ 
+     Storage::DataBase::Instance().Open();
+ 
+@@ -369,6 +371,13 @@
+         });
+ 
+     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
++    if (PipeStats::Enabled()) {
++        LOG_WARNING(Render, "DBG pipe warmup: {} of {} pipelines enqueued in {:.0f} ms",
++                    num_pipelines, num_total_pipelines,
++                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
++                                                              warmup_start)
++                        .count());
++    }
+     if (num_total_pipelines > num_pipelines) {
+         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
+                     num_total_pipelines - num_pipelines);
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1230,6 +1230,8 @@
+                src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+                src/video_core/renderer_vulkan/vk_pipeline_cache.h
+                src/video_core/renderer_vulkan/vk_pipeline_common.cpp
++               src/video_core/renderer_vulkan/vk_pipeline_compiler.cpp
++               src/video_core/renderer_vulkan/vk_pipeline_compiler.h
+                src/video_core/renderer_vulkan/vk_pipeline_common.h
+                src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+                src/video_core/renderer_vulkan/vk_pipeline_serialization.h
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_pipeline_compiler.h
+@@ -0,0 +1,132 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
++
++namespace Vulkan {
++
++struct PipeStats {
++    std::atomic<u64> translate_ns{};
++    std::atomic<u64> layout_ns{};
++    std::atomic<u64> create_ns{};
++    std::atomic<u64> created{};
++    std::atomic<u64> failed{};
++    std::atomic<u64> hits{};
++    std::atomic<u64> misses{};
++    std::atomic<u64> skipped_draws{};
++    std::atomic<u64> waited_ns{};
++    std::atomic<u64> compute_ns{};
++    std::atomic<u64> compute_created{};
++    static PipeStats& Get();
++    static bool Enabled();
++};
++
++struct AsyncPipelineSlot {
++    std::mutex mutex;
++    std::condition_variable cv;
++    bool done{};
++    vk::Result result{vk::Result::eNotReady};
++    vk::UniquePipeline pipeline{};
++};
++
++struct GraphicsCreateJob {
++    vk::Device device{};
++    vk::PipelineCache cache{};
++    GraphicsPipeline* owner{};
++    u64 hash{};
++    GraphicsPipelineKey key{};
++    GraphicsPipeline::SerializationSupport sdata{};
++    std::string debug_name;
++    bool register_data{true};
++
++    VertexInputs<vk::VertexInputAttributeDescription> vertex_attributes{};
++    VertexInputs<vk::VertexInputBindingDescription> vertex_bindings{};
++    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors{};
++    vk::PipelineVertexInputDivisorStateCreateInfo divisor_state{};
++    vk::PipelineVertexInputStateCreateInfo vertex_input_info{};
++    vk::PipelineInputAssemblyStateCreateInfo input_assembly{};
++    vk::PipelineTessellationStateCreateInfo tessellation_state{};
++    vk::StructureChain<vk::PipelineRasterizationStateCreateInfo,
++                       vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT,
++                       vk::PipelineRasterizationDepthClipStateCreateInfoEXT>
++        raster_chain{};
++    vk::PipelineMultisampleStateCreateInfo multisampling{};
++    vk::SampleMask sample_mask{};
++    vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control{};
++    vk::PipelineViewportStateCreateInfo viewport_info{};
++    boost::container::static_vector<vk::DynamicState, 32> dynamic_states{};
++    vk::PipelineDynamicStateCreateInfo dynamic_info{};
++    boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
++        shader_stages{};
++    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci{};
++    std::array<vk::Format, Shader::IR::NumRenderTargets> color_formats{};
++    std::array<vk::SampleCountFlagBits, AmdGpu::NUM_COLOR_BUFFERS> color_samples{};
++    vk::AttachmentSampleCountInfoAMD mixed_samples{};
++    vk::PipelineRenderingCreateInfo pipeline_rendering_ci{};
++    std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments{};
++    vk::PipelineColorBlendStateCreateInfo color_blending{};
++    vk::PipelineDepthStencilStateCreateInfo depth_stencil_info{};
++    vk::GraphicsPipelineCreateInfo pipeline_info{};
++
++    vk::UniquePipeline pipeline{};
++    vk::Result result{vk::Result::eNotReady};
++    u64 create_ns{};
++    u64 queue_ns{};
++    s64 enqueue_ns{};
++
++    void Run() noexcept;
++};
++
++class PipelineCompiler {
++public:
++    explicit PipelineCompiler(u32 num_workers);
++    ~PipelineCompiler();
++
++    void Enqueue(std::unique_ptr<GraphicsCreateJob> job);
++    void EnqueueTask(std::function<void()> task);
++    void DrainFinished(std::vector<std::unique_ptr<GraphicsCreateJob>>& out);
++    bool WaitFor(const GraphicsPipeline* owner, s64 timeout_ns);
++    void WaitIdle();
++    void Shutdown();
++
++    [[nodiscard]] u32 Pending() const noexcept {
++        return pending.load(std::memory_order_relaxed);
++    }
++    [[nodiscard]] bool HasFinished() const noexcept {
++        return finished_count.load(std::memory_order_acquire) != 0;
++    }
++    [[nodiscard]] u32 NumWorkers() const noexcept {
++        return static_cast<u32>(workers.size());
++    }
++
++private:
++    void WorkerMain();
++
++    std::mutex mutex;
++    std::condition_variable work_cv;
++    std::condition_variable done_cv;
++    struct Task {
++        std::unique_ptr<GraphicsCreateJob> job;
++        std::function<void()> fn;
++    };
++    std::deque<Task> queue;
++    std::vector<std::unique_ptr<GraphicsCreateJob>> finished;
++    std::vector<std::thread> workers;
++    std::atomic<u32> pending{};
++    std::atomic<u32> finished_count{};
++    bool stopping{};
++};
++
++} // namespace Vulkan
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_pipeline_compiler.cpp
+@@ -0,0 +1,155 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++
++#include "common/logging/log.h"
++#include "video_core/renderer_vulkan/vk_pipeline_compiler.h"
++
++namespace Vulkan {
++
++static s64 NowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++PipeStats& PipeStats::Get() {
++    static PipeStats stats;
++    return stats;
++}
++
++bool PipeStats::Enabled() {
++    static const bool enabled = std::getenv("SHADPS4_DBG_PIPE") != nullptr;
++    return enabled;
++}
++
++void GraphicsCreateJob::Run() noexcept {
++    const s64 start = NowNs();
++    if (enqueue_ns != 0) {
++        queue_ns = static_cast<u64>(start - enqueue_ns);
++    }
++    try {
++        auto [r, p] = device.createGraphicsPipelineUnique(cache, pipeline_info);
++        result = r;
++        if (r == vk::Result::eSuccess) {
++            pipeline = std::move(p);
++        }
++    } catch (...) {
++        result = vk::Result::eErrorUnknown;
++    }
++    create_ns = static_cast<u64>(NowNs() - start);
++}
++
++PipelineCompiler::PipelineCompiler(u32 num_workers) {
++    for (u32 i = 0; i < num_workers; ++i) {
++        workers.emplace_back([this] { WorkerMain(); });
++    }
++}
++
++PipelineCompiler::~PipelineCompiler() {
++    Shutdown();
++}
++
++void PipelineCompiler::Shutdown() {
++    {
++        std::scoped_lock lock{mutex};
++        if (stopping && workers.empty()) {
++            return;
++        }
++        stopping = true;
++    }
++    work_cv.notify_all();
++    for (auto& worker : workers) {
++        if (worker.joinable()) {
++            worker.join();
++        }
++    }
++    workers.clear();
++    std::scoped_lock lock{mutex};
++    queue.clear();
++    pending.store(0);
++}
++
++void PipelineCompiler::Enqueue(std::unique_ptr<GraphicsCreateJob> job) {
++    job->enqueue_ns = NowNs();
++    {
++        std::scoped_lock lock{mutex};
++        if (stopping) {
++            return;
++        }
++        queue.push_back(Task{std::move(job), {}});
++        pending.fetch_add(1);
++    }
++    work_cv.notify_one();
++}
++
++void PipelineCompiler::EnqueueTask(std::function<void()> task) {
++    {
++        std::scoped_lock lock{mutex};
++        if (stopping) {
++            return;
++        }
++        queue.push_back(Task{nullptr, std::move(task)});
++        pending.fetch_add(1);
++    }
++    work_cv.notify_one();
++}
++
++void PipelineCompiler::DrainFinished(std::vector<std::unique_ptr<GraphicsCreateJob>>& out) {
++    std::scoped_lock lock{mutex};
++    for (auto& job : finished) {
++        out.push_back(std::move(job));
++    }
++    finished.clear();
++    finished_count.store(0, std::memory_order_release);
++}
++
++bool PipelineCompiler::WaitFor(const GraphicsPipeline* owner, s64 timeout_ns) {
++    std::unique_lock lock{mutex};
++    return done_cv.wait_for(lock, std::chrono::nanoseconds(timeout_ns), [&] {
++        return std::ranges::any_of(finished, [&](const auto& j) { return j->owner == owner; });
++    });
++}
++
++void PipelineCompiler::WaitIdle() {
++    std::unique_lock lock{mutex};
++    done_cv.wait(lock, [&] { return pending.load() == 0 || stopping; });
++}
++
++void PipelineCompiler::WorkerMain() {
++    while (true) {
++        Task task;
++        {
++            std::unique_lock lock{mutex};
++            work_cv.wait(lock, [&] { return stopping || !queue.empty(); });
++            if (stopping) {
++                return;
++            }
++            task = std::move(queue.front());
++            queue.pop_front();
++        }
++        if (task.job) {
++            task.job->Run();
++        } else if (task.fn) {
++            try {
++                task.fn();
++            } catch (...) {
++            }
++        }
++        {
++            std::scoped_lock lock{mutex};
++            if (task.job) {
++                finished.push_back(std::move(task.job));
++                finished_count.store(static_cast<u32>(finished.size()),
++                                     std::memory_order_release);
++            }
++            pending.fetch_sub(1);
++        }
++        done_cv.notify_all();
++    }
++}
++
++} // namespace Vulkan

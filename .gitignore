@@ -1,0 +1,10 @@
+build-*/
+logs/
+git/
+driver-dbg/
+stable
+tools/.wid
+.env
+*.dSYM/
+.DS_Store
+__pycache__/

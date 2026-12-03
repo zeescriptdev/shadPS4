@@ -1,0 +1,163 @@
+--- a/src/shader_recompiler/runtime_info.h
++++ b/src/shader_recompiler/runtime_info.h
+@@ -203,6 +203,7 @@
+     u32 num_inputs;
+     std::array<PsInput, 32> inputs;
+     std::array<PsColorBuffer, MaxColorBuffers> color_buffers;
++    std::array<u8, MaxColorBuffers> export_to_cb;
+     AmdGpu::ShaderExportFormat z_export_format : 4;
+     u32 num_samples : 8;
+     u32 mrtz_mask : 4;
+@@ -225,6 +226,7 @@
+ 
+     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
+         return std::ranges::equal(color_buffers, other.color_buffers) &&
++               export_to_cb == other.export_to_cb &&
+                en_flags == other.en_flags && addr_flags == other.addr_flags &&
+                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
+                num_samples == other.num_samples && mrtz_mask == other.mrtz_mask &&
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -249,7 +249,34 @@
+                 .default_value = u16(ps_inputs[i].default_value),
+             };
+         }
++        std::array<u8, Shader::MaxColorBuffers> export_to_cb;
++        std::array<u8, Shader::MaxColorBuffers> cb_to_export;
+         for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
++            export_to_cb[i] = static_cast<u8>(i);
++            cb_to_export[i] = static_cast<u8>(i);
++        }
++        {
++            std::array<u8, Shader::MaxColorBuffers> export_slots;
++            std::array<u8, Shader::MaxColorBuffers> enabled_cbs;
++            u32 num_slots = 0;
++            u32 num_cbs = 0;
++            for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
++                if (regs.color_export_format.GetFormat(i) != AmdGpu::ShaderExportFormat::Zero) {
++                    export_slots[num_slots++] = static_cast<u8>(i);
++                }
++                if (regs.color_shader_mask.GetMask(i) != 0) {
++                    enabled_cbs[num_cbs++] = static_cast<u8>(i);
++                }
++            }
++            if (num_slots != 0 && num_slots == num_cbs) {
++                for (u32 i = 0; i < num_slots; i++) {
++                    export_to_cb[export_slots[i]] = enabled_cbs[i];
++                    cb_to_export[enabled_cbs[i]] = export_slots[i];
++                }
++            }
++        }
++        info.hw.fs.export_to_cb = export_to_cb;
++        for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
+             const auto& col_buf = regs.color_buffers[i];
+             const auto data_format = col_buf.GetDataFmt();
+             const auto num_format = col_buf.GetNumberFmt();
+@@ -266,7 +293,7 @@
+                 .swizzle = col_buf.Swizzle().raw,
+                 .num_class = u16(AmdGpu::GetNumberClass(num_format)),
+                 .num_conversion = u16(col_buf.GetNumberConversion()),
+-                .export_format = u16(regs.color_export_format.GetFormat(i)),
++                .export_format = u16(regs.color_export_format.GetFormat(cb_to_export[i])),
+                 .blend_self_scale =
+                     !col_buf.info.blend_bypass && regs.blend_control[i].NeedsSelfScale(),
+                 .needs_unorm_fixup = needs_unorm_fixup,
+@@ -429,6 +456,22 @@
+                 }
+             }
+             LOG_WARNING(Render_Vulkan, "DBG pipeline {:#x}:{}", pipeline_hash, stages);
++            const auto& dbg_regs = liverpool->regs;
++            std::string cbs;
++            for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
++                const auto& col_buf = dbg_regs.color_buffers[cb];
++                if (!col_buf) {
++                    continue;
++                }
++                cbs += fmt::format(
++                    " [cb{} addr={:#x} df={} nf={} exp={} tmask={:#x} smask={:#x}]", cb,
++                    col_buf.Address(), static_cast<int>(col_buf.GetDataFmt()),
++                    static_cast<int>(col_buf.GetNumberFmt()),
++                    static_cast<int>(dbg_regs.color_export_format.GetFormat(cb)),
++                    dbg_regs.color_target_mask.GetMask(cb), dbg_regs.color_shader_mask.GetMask(cb));
++            }
++            LOG_WARNING(Render_Vulkan, "DBG pipeline cb {:#x} mrt_mask={:#x}{}", pipeline_hash,
++                        graphics_key.mrt_mask, cbs);
+         }
+ 
+         DebugCapturePipeline(false);
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1241,8 +1241,16 @@
+             if (reported.insert({stage.pgm_hash, image_idx}).second) {
+                 LOG_WARNING(Render_Vulkan,
+                             "Incompatible image descriptor array element {} in shader {:#x} "
+-                            "resource {}, further mismatches are not reported",
+-                            i, stage.pgm_hash, image_idx);
++                            "resource {} (view {} vs {}, int {} vs {}, conv {} vs {}, fmt {} vs {}), "
++                            "further mismatches are not reported",
++                            i, stage.pgm_hash, image_idx,
++                            static_cast<int>(tsharp.GetViewType(image_desc.is_array)),
++                            static_cast<int>(representative.GetViewType(image_desc.is_array)),
++                            AmdGpu::IsInteger(num_fmt),
++                            AmdGpu::IsInteger(representative.GetNumberFmt()),
++                            static_cast<int>(tsharp.GetNumberConversion()),
++                            static_cast<int>(representative.GetNumberConversion()),
++                            static_cast<int>(data_fmt), static_cast<int>(representative.GetDataFmt()));
+             }
+             out.image_id = {};
+             return;
+--- a/src/shader_recompiler/frontend/translate/export.cpp
++++ b/src/shader_recompiler/frontend/translate/export.cpp
+@@ -122,7 +122,6 @@
+ void Translator::ExportRenderTarget(const GcnInst& inst) {
+     const auto& exp = inst.control.exp;
+     const IR::Attribute mrt{exp.target};
+-    info.mrt_mask |= 1u << static_cast<u8>(mrt);
+     static const char* const dbg_index_mode = std::getenv("SHADPS4_DBG_INDEX_COLOR");
+     if (dbg_index_mode && info.hw_stage == HwStage::Fragment &&
+         mrt == IR::Attribute::RenderTarget0 &&
+@@ -131,7 +130,12 @@
+     }
+ 
+     // Dual source blending uses MRT1 for exporting src1
+-    u32 color_buffer_idx = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
++    const u32 export_slot = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
++    u32 color_buffer_idx = export_slot < runtime_info.hw.fs.export_to_cb.size()
++                               ? runtime_info.hw.fs.export_to_cb[export_slot]
++                               : export_slot;
++    const IR::Attribute target{static_cast<u32>(IR::Attribute::RenderTarget0) + color_buffer_idx};
++    info.mrt_mask |= 1u << color_buffer_idx;
+     if (runtime_info.hw.fs.dual_source_blending && mrt == IR::Attribute::RenderTarget1) {
+         color_buffer_idx = 0;
+     }
+@@ -187,8 +191,8 @@
+     static const char* const dbg_shader_id = std::getenv("SHADPS4_DBG_SHADER_ID");
+     const bool dbg_replace =
+         dbg_shader_id && info.hw_stage == HwStage::Fragment &&
+-        ((dbg_shader_id[0] == '1' && mrt == IR::Attribute::RenderTarget1) ||
+-         (dbg_shader_id[0] == '2' && mrt == IR::Attribute::RenderTarget0));
++        ((dbg_shader_id[0] == '1' && target == IR::Attribute::RenderTarget1) ||
++         (dbg_shader_id[0] == '2' && target == IR::Attribute::RenderTarget0));
+     const auto dbg_color = DbgShaderIdColor(info.pgm_hash);
+     const auto dbg_linear = [](u8 byte) {
+         const float c = byte / 255.0f;
+@@ -211,7 +215,7 @@
+             // FIXME: Fix-up for GPUs where float-to-unorm rounding is off from expected.
+             converted = ir.FPSub(converted, ir.Imm32(1.f / 127500.f));
+         }
+-        ir.SetAttribute(mrt, converted, i);
++        ir.SetAttribute(target, converted, i);
+     }
+ }
+ 
+--- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -12,7 +12,7 @@
+ 
+ namespace Serialization {
+ /* You should increment versions below once corresponding serialization scheme is changed. */
+-static constexpr u32 ShaderBinaryVersion = 25u;
++static constexpr u32 ShaderBinaryVersion = 26u;
+ static constexpr u32 ShaderMetaVersion = 9u;
+ static constexpr u32 PipelineKeyVersion = 5u;
+ } // namespace Serialization

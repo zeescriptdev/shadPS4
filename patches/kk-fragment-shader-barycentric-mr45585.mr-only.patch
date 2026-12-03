@@ -1,0 +1,1869 @@
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index fdb3d288781..2736b69008e 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -75,7 +75,7 @@ Environment variables
+ 
+ KosmicKrisp specific environment variables:
+ 
+-- ``MESA_KK_DEBUG``: ``msl`` to log all generated Metal Shading Language (MSL) shaders. ``force_robustness`` to force robustness on all shaders.
++- ``MESA_KK_DEBUG``: ``msl`` to log all generated Metal Shading Language (MSL) shaders. ``force_robustness`` to force robustness on all shaders. ``force_per_vertex_buffer`` to pass the ``PerVertexKHR`` values of emulated shaders through memory, as when the varying slots are not enough.
+ - ``MESA_KK_GPU_CAPTURE``: Enables Metal capture, can be controlled using debug utils labels or using ``MESA_KK_GPU_CAPTURE_IMMEDIATELY``. Set to ``1`` to activate.
+ - ``MESA_KK_GPU_CAPTURE_IMMEDIATELY``: Starts Metal capture at device creation and ends it at device destruction. Set to ``1`` to activate.
+ - ``MESA_KK_GPU_CAPTURE_DIRECTORY``: Metal capture will be saved to the specified directory. Defaults to Xcode if no path is provided.
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index 8107908d3aa..e5ef27cdc79 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -30,6 +30,7 @@ void mtl_device_get_architecture_name(mtl_device *dev, char buffer[256]);
+ uint32_t mtl_device_get_gpu_apple_family(mtl_device *dev);
+ uint64_t mtl_device_get_registry_id(mtl_device *dev);
+ bool mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count);
++bool mtl_device_supports_shader_barycentric_coordinates(mtl_device *dev);
+ struct mtl_size mtl_device_max_threads_per_threadgroup(mtl_device *dev);
+ uint32_t mtl_device_max_threadgroup_memory_length(mtl_device *dev);
+ uint64_t mtl_device_max_buffer_length(mtl_device *dev);
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index b02191c5aea..d55b81ad442 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -123,6 +123,15 @@
+    }
+ }
+ 
++bool
++mtl_device_supports_shader_barycentric_coordinates(mtl_device *dev)
++{
++   @autoreleasepool {
++      id<MTLDevice> device = (id<MTLDevice>)dev;
++      return [device supportsShaderBarycentricCoordinates];
++   }
++}
++
+ struct mtl_size
+ mtl_device_max_threads_per_threadgroup(mtl_device *dev)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index c0c415204cd..4cd86fe3625 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -53,6 +53,12 @@ mtl_device_supports_sample_count(mtl_device *dev, uint32_t sample_count)
+    return false;
+ }
+ 
++bool
++mtl_device_supports_shader_barycentric_coordinates(mtl_device *dev)
++{
++   return false;
++}
++
+ struct mtl_size
+ mtl_device_max_threads_per_threadgroup(mtl_device *dev)
+ {
+diff --git a/src/kosmickrisp/compiler/msl_nir_lower_common.c b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+index 757af5c73d0..aadb3ac3164 100644
+--- a/src/kosmickrisp/compiler/msl_nir_lower_common.c
++++ b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+@@ -338,10 +338,15 @@ msl_disable_triangle_merge(nir_shader *nir)
+ 
+    nir_builder b = nir_builder_at(nir_before_impl(entrypoint));
+ 
++   bool use_linear = BITSET_TEST(nir->info.system_values_read,
++                                 SYSTEM_VALUE_BARYCENTRIC_LINEAR_COORD);
+    nir_def *barycentric = nir_load_barycentric_coord_pixel(
+-      &b, 32u, .interp_mode = INTERP_MODE_SMOOTH);
++      &b, 32u,
++      .interp_mode =
++         use_linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH);
+    BITSET_SET(nir->info.system_values_read,
+-              SYSTEM_VALUE_BARYCENTRIC_PERSP_COORD);
++              use_linear ? SYSTEM_VALUE_BARYCENTRIC_LINEAR_COORD
++                         : SYSTEM_VALUE_BARYCENTRIC_PERSP_COORD);
+ 
+    nir_def *all_negative =
+       nir_flt_imm(&b, nir_channel(&b, barycentric, 0u), 0.0);
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 84174eb154b..c90fb4e7f15 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -62,7 +62,9 @@ static const char *sysval_table[SYSTEM_VALUE_MAX] = {
+    [SYSTEM_VALUE_SAMPLE_MASK_IN] = "uint gl_SampleMask [[sample_mask]]",
+    [SYSTEM_VALUE_PRIMITIVE_ID] = "uint gl_PrimitiveID [[primitive_id]]",
+    [SYSTEM_VALUE_BARYCENTRIC_PERSP_COORD] =
+-      "float3 gl_BaryCoord [[barycentric_coord]]",
++      "float3 gl_BaryCoord [[barycentric_coord, center_perspective]]",
++   [SYSTEM_VALUE_BARYCENTRIC_LINEAR_COORD] =
++      "float3 gl_BaryCoordNoPersp [[barycentric_coord, center_no_perspective]]",
+    [SYSTEM_VALUE_AMPLIFICATION_ID_KK] =
+       "uint mtl_AmplificationID [[amplification_id]]",
+    [SYSTEM_VALUE_FIRST_VERTEX] = "uint gl_FirstVertex [[base_vertex]]",
+@@ -1227,7 +1229,11 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, "gl_PrimitiveID;\n");
+       break;
+    case nir_intrinsic_load_barycentric_coord_pixel:
+-      P(ctx, "gl_BaryCoord;\n");
++      if (nir_intrinsic_interp_mode(instr) == INTERP_MODE_NOPERSPECTIVE) {
++         P(ctx, "gl_BaryCoordNoPersp;\n");
++      } else {
++         P(ctx, "gl_BaryCoord;\n");
++      }
+       break;
+    case nir_intrinsic_load_sample_pos:
+       P(ctx, "get_sample_position(gl_SampleID);\n");
+diff --git a/src/kosmickrisp/libkk/kk_draws.cl b/src/kosmickrisp/libkk/kk_draws.cl
+index f3afac017af..61793fe54b1 100644
+--- a/src/kosmickrisp/libkk/kk_draws.cl
++++ b/src/kosmickrisp/libkk/kk_draws.cl
+@@ -77,7 +77,8 @@ libkk_unroll_geometry(
+    constant uint32_t *in_draw, global uint32_t *out_draw,
+    uint32_t in_draw_stride_el, uint32_t restart_index,
+    uint32_t index_buffer_size_el, uint32_t in_el_size_B,
+-   uint32_t out_el_size_B, uint32_t flatshade_first, uint32_t mode)
++   uint32_t out_el_size_B, uint32_t flatshade_first,
++   uint32_t emulate_flatshade_last, uint32_t mode)
+ {
+    uint gid = cl_group_id.x;
+    in_draw += gid * in_draw_stride_el;
+@@ -86,7 +87,53 @@ libkk_unroll_geometry(
+    POLY_DECL_UNROLL_RESTART_SCRATCH(scratch, 1024);
+    poly_unroll_geometry(out_draw, heap, in_draw, index_buffer,
+                         index_buffer_size_el, in_el_size_B, out_el_size_B,
+-                        restart_index, flatshade_first, true, mode, scratch);
++                        restart_index, flatshade_first, emulate_flatshade_last,
++                        mode, scratch);
++}
++
++/*
++ * PerVertexKHR emulation issues every draw as a non-indexed point, line or
++ * triangle list starting at vertex 0, with one vertex per primitive vertex.
++ * The vertex shader reads the first vertex/index and vertex offset from the
++ * original command.
++ */
++KERNEL(32)
++libkk_per_vertex_draw(global uint32_t *out, constant uint32_t *in,
++                      uint32_t in_stride_el, uint32_t indexed, uint32_t mode)
++{
++   uint draw = cl_global_id.x;
++   in += draw * in_stride_el;
++   out += draw * 4;
++
++   uint32_t count = in[0];
++   uint32_t prims, prim_vertices;
++   switch (mode) {
++   case MESA_PRIM_POINTS:
++      prim_vertices = 1;
++      prims = count;
++      break;
++   case MESA_PRIM_LINES:
++      prim_vertices = 2;
++      prims = count / 2;
++      break;
++   case MESA_PRIM_LINE_STRIP:
++      prim_vertices = 2;
++      prims = count >= 2 ? count - 1 : 0;
++      break;
++   case MESA_PRIM_TRIANGLES:
++      prim_vertices = 3;
++      prims = count / 3;
++      break;
++   default:
++      prim_vertices = 3;
++      prims = count >= 3 ? count - 2 : 0;
++      break;
++   }
++
++   out[0] = prims * prim_vertices;
++   out[1] = in[1];
++   out[2] = 0;
++   out[3] = indexed ? in[4] : in[3];
+ }
+ 
+ /* Unrolls restart without reordering vertices for a GS input. */
+@@ -110,7 +157,8 @@ libkk_unroll_adjacency(uint64_t index_buffer, global struct poly_heap *heap,
+                        constant uint32_t *in_draw, global uint32_t *out_draw,
+                        uint32_t in_draw_stride_el,
+                        uint32_t index_buffer_size_el, uint32_t in_el_size_B,
+-                       uint32_t flatshade_first, uint32_t mode)
++                       uint32_t flatshade_first,
++                       uint32_t emulate_flatshade_last, uint32_t mode)
+ {
+    uint tid = cl_local_id.x;
+    in_draw += cl_group_id.x * in_draw_stride_el;
+@@ -140,7 +188,8 @@ libkk_unroll_adjacency(uint64_t index_buffer, global struct poly_heap *heap,
+          uint id =
+             poly_vertex_id_for_topology(mode, flatshade_first, i, vtx, prims);
+          uint x = (i * out_per_prim) + poly_output_vertex_id_for_topology(
+-                                          out_mode, flatshade_first, true, k);
++                                          out_mode, flatshade_first,
++                                          emulate_flatshade_last, k);
+          poly_store_index(
+             out_ptr, sizeof(uint32_t), x,
+             poly_load_index(in_ptr, in_range_el, id, in_el_size_B));
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 514ed85cb29..7240a6b793a 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -93,6 +93,22 @@ struct kk_per_draw_data {
+ 
+    /* Whether the last vertex of a primitive is its provoking vertex */
+    uint32_t provoking_last;
++
++   /* PerVertexKHR emulation. Index buffer of the draw, 0 if non-indexed. */
++   uint64_t per_vertex_index_addr;
++   uint32_t per_vertex_index_size;
++   uint32_t per_vertex_first_vertex;
++   int32_t per_vertex_base_vertex;
++   uint32_t per_vertex_topology;
++   /* Number of index buffer elements. */
++   uint32_t per_vertex_index_count;
++   /* The original indirect command is drawn, so vertex IDs start at its first
++    * vertex/index plus vertex offset. */
++   uint32_t per_vertex_raw_indirect;
++   /* Original indirect command of the draw, 0 for direct draws. */
++   uint64_t per_vertex_indirect_addr;
++   /* Heap the PerVertexKHR buffer is allocated from, 0 if unused. */
++   uint64_t per_vertex_heap;
+ };
+ 
+ struct kk_attachment {
+@@ -171,6 +187,8 @@ struct kk_graphics_state {
+       struct kk_addr_range gpu;
+       uint8_t bytes_per_index;
+       uint64_t null_addr;
++      /* uint32 0, 1, 2, ... for PerVertexKHR emulated indirect draws. */
++      struct kk_addr_range identity;
+    } index;
+ 
+    /* Vertex buffers */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index dc79dd457fc..9dcc42087eb 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1714,8 +1714,12 @@ kk_set_unrolled_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+ 
+ /* Unrolling will always be done through indirect rendering, so if this is
+  * called from non-indirect calls, we will fake it. */
++/* With emulate_flatshade_last, last-vertex provoking triangles are rotated so
++ * the provoking vertex comes first. The PerVertexKHR emulation needs the
++ * Vulkan vertex order instead and handles the provoking vertex itself. */
+ static bool
+-kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                   bool emulate_flatshade_last)
+ {
+    if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
+       return false;
+@@ -1742,6 +1746,7 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       .in_el_size_B = data->index_buffer_el_size_B,
+       .out_el_size_B = 4u,
+       .flatshade_first = data->flatshade_first,
++      .emulate_flatshade_last = emulate_flatshade_last,
+       .mode = data->prim,
+    };
+ 
+@@ -1763,7 +1768,8 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ /* Metal has no adjacency topologies, so draws without a GS draw the lines or
+  * triangles they rasterize instead. */
+ static bool
+-kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
++                    bool emulate_flatshade_last)
+ {
+    if (unlikely(!kk_convert_to_indirect_draw(cmd, data)))
+       return false;
+@@ -1784,6 +1790,7 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+                        : 0u,
+       .in_el_size_B = data->index_buffer_el_size_B,
+       .flatshade_first = data->flatshade_first,
++      .emulate_flatshade_last = emulate_flatshade_last,
+       .mode = data->prim,
+    };
+ 
+@@ -2132,18 +2139,34 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+       if (tess_args.gpu) {
+          kk_upload_tess_params(cmd, tess_args.cpu, draw);
+       }
++
++      struct kk_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++      if (!geom && fs && fs->info.fs.emulates_per_vertex_inputs) {
++         struct kk_device *dev = kk_cmd_buffer_device(cmd);
++         struct kk_per_draw_data *pd = &gfx->per_draw_data;
++         pd->per_vertex_indirect_addr = gfx->tess.out_draws_addr;
++         pd->per_vertex_index_addr = dev->heap->gpu + sizeof(struct poly_heap);
++         pd->per_vertex_index_size = 4u;
++         pd->per_vertex_index_count =
++            (dev->heap->size_B - sizeof(struct poly_heap)) / 4u;
++         pd->per_vertex_first_vertex = 0u;
++         pd->per_vertex_base_vertex = 0;
++         pd->per_vertex_topology = gfx->tess.prim;
++         pd->per_vertex_heap =
++            fs->info.fs.per_vertex_uses_heap ? kk_heap(cmd) : 0u;
++      }
+    }
+ 
+    if (geom) {
+       gfx->per_draw_data.geometry_params =
+          kk_upload_geometry_params(cmd, draw, gs_restart);
+-
+-      const struct vk_dynamic_graphics_state *dyn =
+-         &cmd->vk.dynamic_graphics_state;
+-      gfx->per_draw_data.provoking_last =
+-         dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    }
+ 
++   /* Read by GS and the PerVertexKHR emulation */
++   gfx->per_draw_data.provoking_last =
++      cmd->vk.dynamic_graphics_state.rs.provoking_vertex ==
++      VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++
+    struct kk_ptr shader_data_gpu =
+       kk_pool_upload(cmd, &gfx->per_draw_data, sizeof(gfx->per_draw_data), 8u);
+    if (unlikely(!shader_data_gpu.gpu))
+@@ -2413,8 +2436,13 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+    struct kk_draw_data draw = {
+       .index.gpu = data->index_buffer,
+       .index.el_size_B = data->index_buffer_el_size_B,
+-      .primitive_type =
+-         emulated ? 0u : mesa_prim_to_mtl_primitive_type(data->prim),
++      /* Fans only get here with the PerVertexKHR emulation, which draws them
++       * as triangle lists. */
++      .primitive_type = emulated ? 0u
++                                 : mesa_prim_to_mtl_primitive_type(
++                                      data->prim == MESA_PRIM_TRIANGLE_FAN
++                                         ? MESA_PRIM_TRIANGLES
++                                         : data->prim),
+    };
+ 
+    if (data->indirect) {
+@@ -2443,6 +2471,235 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+    return draw;
+ }
+ 
++/* Largest index buffer, in elements, an identity index buffer is made for. */
++#define KK_PER_VERTEX_MAX_IDENTITY (1u << 20)
++
++/* Indirect lists can be drawn from their own command. */
++static bool
++per_vertex_draws_raw_indirect(const struct kk_draw_command *data)
++{
++   if (data->prim != MESA_PRIM_POINTS && data->prim != MESA_PRIM_LINES &&
++       data->prim != MESA_PRIM_TRIANGLES)
++      return false;
++   return !data->indexed ||
++          data->index_buffer.range / data->index_buffer_el_size_B <=
++             KK_PER_VERTEX_MAX_IDENTITY;
++}
++
++/* Index buffer 0, 1, 2, ... with at least count elements, cached for the
++ * command buffer. */
++static struct kk_addr_range
++kk_per_vertex_identity(struct kk_cmd_buffer *cmd, uint32_t count)
++{
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   count = MAX2(count, 1u);
++   if (gfx->index.identity.range < count * sizeof(uint32_t)) {
++      struct kk_ptr ptr =
++         kk_pool_alloc(cmd, count * sizeof(uint32_t), sizeof(uint32_t));
++      if (unlikely(!ptr.gpu))
++         return gfx->index.identity;
++      uint32_t *indices = ptr.cpu;
++      for (uint32_t i = 0u; i < count; i++)
++         indices[i] = i;
++      gfx->index.identity = (struct kk_addr_range){
++         .addr = ptr.gpu,
++         .range = count * sizeof(uint32_t),
++      };
++   }
++   return gfx->index.identity;
++}
++
++/* Indexed draws are issued as non-indexed so every triangle corner gets its
++ * own vertex shader invocation. The vertex shader reads the index buffer.
++ * Indirect lists keep their command: indexed ones read an identity index
++ * buffer instead of the application's. */
++static void
++kk_prepare_per_vertex_draw(struct kk_cmd_buffer *cmd,
++                           const struct kk_draw_command *data, uint32_t draw_id,
++                           uint64_t converted_draws, struct kk_draw_data *draw)
++{
++   struct kk_per_draw_data *per_draw = &cmd->state.gfx.per_draw_data;
++   struct kk_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   per_draw->per_vertex_heap =
++      fs->info.fs.per_vertex_uses_heap ? kk_heap(cmd) : 0u;
++   per_draw->per_vertex_topology = data->prim;
++   per_draw->per_vertex_indirect_addr = 0u;
++   per_draw->per_vertex_raw_indirect = 0u;
++
++   if (kk_grid_is_indirect(draw->grid)) {
++      per_draw->per_vertex_indirect_addr =
++         data->indirect_command.addr + draw_id * data->indirect_command.stride;
++      per_draw->per_vertex_index_addr = 0u;
++      per_draw->per_vertex_index_count = 0u;
++      if (draw->index.el_size_B) {
++         struct kk_addr_range index_range =
++            kk_sanitize_index_range(cmd, draw->index.gpu);
++         per_draw->per_vertex_index_addr = index_range.addr;
++         per_draw->per_vertex_index_count =
++            index_range.range / draw->index.el_size_B;
++      }
++      per_draw->per_vertex_index_size = draw->index.el_size_B;
++      per_draw->per_vertex_first_vertex = 0u;
++      per_draw->per_vertex_base_vertex = 0;
++      if (per_vertex_draws_raw_indirect(data)) {
++         per_draw->per_vertex_raw_indirect = 1u;
++         if (draw->index.el_size_B) {
++            struct kk_addr_range identity =
++               kk_per_vertex_identity(cmd, per_draw->per_vertex_index_count);
++            draw->index.gpu = identity;
++            draw->index.el_size_B = 4u;
++         }
++         return;
++      }
++      draw->grid = kk_grid_indirect(converted_draws +
++                                    draw_id * sizeof(VkDrawIndirectCommand));
++      draw->index.el_size_B = 0u;
++      draw->vertex_offset = 0u;
++      draw->primitive_type = mesa_prim_to_mtl_primitive_type(
++         data->prim == MESA_PRIM_TRIANGLE_FAN ||
++               data->prim == MESA_PRIM_TRIANGLE_STRIP
++            ? MESA_PRIM_TRIANGLES
++         : data->prim == MESA_PRIM_LINE_STRIP ? MESA_PRIM_LINES
++                                              : data->prim);
++      return;
++   }
++
++   /* Issue an equivalent list with one vertex per primitive vertex. */
++   uint32_t count = draw->grid.size.x;
++   enum mesa_prim list_prim;
++   uint32_t prims, prim_vertices;
++   switch (data->prim) {
++   case MESA_PRIM_POINTS:
++      list_prim = MESA_PRIM_POINTS;
++      prim_vertices = 1u;
++      prims = count;
++      break;
++   case MESA_PRIM_LINES:
++      list_prim = MESA_PRIM_LINES;
++      prim_vertices = 2u;
++      prims = count / 2u;
++      break;
++   case MESA_PRIM_LINE_STRIP:
++      list_prim = MESA_PRIM_LINES;
++      prim_vertices = 2u;
++      prims = count >= 2u ? count - 1u : 0u;
++      break;
++   case MESA_PRIM_TRIANGLES:
++      list_prim = MESA_PRIM_TRIANGLES;
++      prim_vertices = 3u;
++      prims = count / 3u;
++      break;
++   default:
++      list_prim = MESA_PRIM_TRIANGLES;
++      prim_vertices = 3u;
++      prims = count >= 3u ? count - 2u : 0u;
++      break;
++   }
++   draw->grid.size.x = prims * prim_vertices;
++   draw->primitive_type = mesa_prim_to_mtl_primitive_type(list_prim);
++
++   if (draw->index.el_size_B) {
++      struct kk_addr_range index_range =
++         kk_sanitize_index_range(cmd, draw->index.gpu);
++      per_draw->per_vertex_index_addr = index_range.addr;
++      per_draw->per_vertex_index_size = draw->index.el_size_B;
++      per_draw->per_vertex_index_count =
++         index_range.range / draw->index.el_size_B;
++      per_draw->per_vertex_first_vertex = 0u;
++      per_draw->per_vertex_base_vertex = (int32_t)draw->vertex_offset;
++      draw->index.el_size_B = 0u;
++      draw->vertex_offset = 0u;
++   } else {
++      per_draw->per_vertex_index_addr = 0u;
++      per_draw->per_vertex_index_size = 0u;
++      per_draw->per_vertex_index_count = 0u;
++      per_draw->per_vertex_first_vertex = draw->vertex_offset;
++      per_draw->per_vertex_base_vertex = 0;
++      draw->vertex_offset = 0u;
++   }
++}
++
++/* The PerVertexKHR emulation of a GS runs on its rasterization VS. That draw
++ * is set up like an application draw of the GS output topology: restarts
++ * between output strips are unrolled to lists, then each primitive corner
++ * gets its own vertex shader invocation. The per-draw data is uploaded again
++ * for the rasterization draw. */
++static bool
++kk_prepare_gs_per_vertex_draw(struct kk_cmd_buffer *cmd,
++                              const struct kk_draw_command *data,
++                              struct kk_draw_data *rast)
++{
++   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
++   struct kk_draw_command gs_draw = {
++      .prim = gs->info.gs.mode,
++      .index_buffer = rast->index.gpu,
++      .index_buffer_el_size_B = rast->index.el_size_B,
++      .indexed = rast->index.el_size_B != 0u,
++      .flatshade_first = data->flatshade_first,
++      .draw_count = 1u,
++   };
++   gs_draw.restart = gs_draw.indexed && gs_draw.prim != MESA_PRIM_POINTS;
++   gs_draw.restart_index =
++      rast->index.el_size_B == sizeof(uint16_t) ? UINT16_MAX : UINT32_MAX;
++
++   if (kk_grid_is_indirect(rast->grid)) {
++      gs_draw.indirect = true;
++      gs_draw.indirect_command.addr = rast->grid.addr;
++      gs_draw.indirect_command.stride =
++         gs_draw.indexed ? sizeof(VkDrawIndexedIndirectCommand)
++                         : sizeof(VkDrawIndirectCommand);
++   } else if (gs_draw.indexed) {
++      gs_draw.indexed_draws[0] = (VkDrawIndexedIndirectCommand){
++         .indexCount = rast->grid.size.x,
++         .instanceCount = rast->grid.size.y,
++         .vertexOffset = (int32_t)rast->vertex_offset,
++         .firstInstance = rast->grid.size.z,
++      };
++   } else {
++      gs_draw.draws[0] = (VkDrawIndirectCommand){
++         .vertexCount = rast->grid.size.x,
++         .instanceCount = rast->grid.size.y,
++         .firstVertex = rast->vertex_offset,
++         .firstInstance = rast->grid.size.z,
++      };
++   }
++
++   if (gs_draw.restart && !kk_unroll_geometry(cmd, &gs_draw, false))
++      return false;
++
++   struct kk_draw_data draw = *rast;
++   if (gs_draw.indirect) {
++      draw.grid = kk_grid_indirect(gs_draw.indirect_command.addr);
++      draw.index.gpu = gs_draw.index_buffer;
++      draw.index.el_size_B = gs_draw.index_buffer_el_size_B;
++      draw.vertex_offset = 0u;
++   }
++
++   uint64_t converted_draws = 0u;
++   if (gs_draw.indirect && !per_vertex_draws_raw_indirect(&gs_draw)) {
++      struct kk_ptr out = kk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4u);
++      if (unlikely(!out.gpu))
++         return false;
++      libkk_per_vertex_draw(cmd, kk_grid_1d(1u), true, out.gpu,
++                            gs_draw.indirect_command.addr,
++                            gs_draw.indirect_command.stride / sizeof(uint32_t),
++                            gs_draw.indexed, gs_draw.prim);
++      converted_draws = out.gpu;
++   }
++
++   kk_prepare_per_vertex_draw(cmd, &gs_draw, 0u, converted_draws, &draw);
++
++   struct kk_ptr per_draw =
++      kk_pool_upload(cmd, &cmd->state.gfx.per_draw_data,
++                     sizeof(cmd->state.gfx.per_draw_data), 8u);
++   if (unlikely(!per_draw.gpu))
++      return false;
++   mtl_set_address(cmd->argument_table, per_draw.gpu, 2u);
++
++   *rast = draw;
++   return true;
++}
++
+ static void
+ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+@@ -2463,11 +2720,20 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+    bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+-   bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   struct kk_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++
++   bool emulates_per_vertex = fs && fs->info.fs.emulates_per_vertex_inputs;
++   bool per_vertex = !tess && !geom && emulates_per_vertex;
++   bool per_vertex_tess = tess && !geom && emulates_per_vertex;
++   bool per_vertex_gs = geom && emulates_per_vertex;
++   /* Whether the per-vertex emulation of a plain VS needs compute work. */
++   bool per_vertex_compute =
++      per_vertex && ((data->indexed && data->restart) ||
++                     (data->indirect && !per_vertex_draws_raw_indirect(data)));
+ 
+    bool draw_requires_unroll = requires_unroll(cmd, data);
+    if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
+-       geom) {
++       geom || per_vertex_compute) {
+       /* Do a barrier here because the vertex shader is now executed as a
+        * compute shader or relies on work that comes from a compute shader.
+        * We want to avoid emitting MTL_STAGE_DISPATCH for regular
+@@ -2495,16 +2761,41 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       }
+    }
+ 
+-   /* Unroll geometry. Skip draw if we fail. */
+-   if (draw_requires_unroll && !kk_unroll_geometry(cmd, data))
++   /* Unroll geometry. Skip draw if we fail. The per-vertex emulation issues
++    * its own lists. */
++   if (!per_vertex && draw_requires_unroll &&
++       !kk_unroll_geometry(cmd, data, true))
++      return;
++
++   /* Primitive restart: split into a triangle list on the GPU, keeping the
++    * Vulkan vertex order, then emulate on the list. */
++   if (per_vertex && data->indexed && data->restart &&
++       !kk_unroll_geometry(cmd, data, false))
+       return;
+ 
++   /* Rotate the rewritten primitives only when flat inputs need the last
++    * vertex first, like kk_unroll_geometry. The per-vertex emulation handles
++    * last-vertex provoking itself and keeps the Vulkan corner order. */
+    if (!geom && mesa_prim_has_adjacency(data->prim) &&
+-       !kk_unroll_adjacency(cmd, data))
++       !kk_unroll_adjacency(
++          cmd, data, !per_vertex && requires_unroll_flatshade(cmd, data)))
+       return;
+ 
++   uint64_t per_vertex_draws = 0u;
++   if (per_vertex && data->indirect && !per_vertex_draws_raw_indirect(data)) {
++      struct kk_ptr out = kk_pool_alloc(
++         cmd, data->draw_count * sizeof(VkDrawIndirectCommand), 4u);
++      if (unlikely(!out.gpu))
++         return;
++      libkk_per_vertex_draw(cmd, kk_grid_1d(data->draw_count), true, out.gpu,
++                            data->indirect_command.addr,
++                            data->indirect_command.stride / sizeof(uint32_t),
++                            data->indexed, data->prim);
++      per_vertex_draws = out.gpu;
++   }
++
+    if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
+-       draw_was_predicated) {
++       draw_was_predicated || per_vertex_compute) {
+       /* Make the unrolled geometry or the indirect command visible to the
+        * vertex stage. Do this even when TESS/GS is active because that might
+        * execute as a Metal VS. */
+@@ -2534,6 +2825,9 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    for (uint32_t i = 0; i < data->draw_count; i++) {
+       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
+ 
++      if (per_vertex)
++         kk_prepare_per_vertex_draw(cmd, data, i, per_vertex_draws, &draw_data);
++
+       if (data->upload_mask)
+          kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data,
+                                  gs_restart);
+@@ -2542,6 +2836,31 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+          draw_data = kk_launch_tess(cmd, draw_data);
+       if (geom)
+          draw_data = kk_launch_gs_prerast(cmd, data, draw_data, gs_restart);
++      if (per_vertex_gs) {
++         /* The unroll and conversion kernels read what the GS prerast wrote. */
++         mtl_barrier_after_encoder_stages(
++            cs_get_compute(cmd), MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
++            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         if (!kk_prepare_gs_per_vertex_draw(cmd, data, &draw_data))
++            continue;
++      }
++
++      if (per_vertex_tess && kk_grid_is_indirect(draw_data.grid)) {
++         struct kk_ptr out =
++            kk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4u);
++         if (unlikely(!out.gpu))
++            continue;
++         /* The conversion kernel reads the draw the tessellator wrote. */
++         mtl_barrier_after_encoder_stages(
++            cs_get_compute(cmd), MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
++            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         libkk_per_vertex_draw(
++            cmd, kk_grid_1d(1u), true, out.gpu, draw_data.grid.addr,
++            sizeof(VkDrawIndexedIndirectCommand) / sizeof(uint32_t), 1u,
++            cmd->state.gfx.tess.prim);
++         draw_data.grid = kk_grid_indirect(out.gpu);
++         draw_data.index.el_size_B = 0u;
++      }
+ 
+       if (tess || geom) {
+          mtl_compute_encoder *enc = cs_get_compute(cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+index 41084410180..6a4c732bbc2 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -11,6 +11,7 @@ const struct debug_named_value debug_flags[] = {
+    {"nir", KK_DEBUG_NIR},
+    {"msl", KK_DEBUG_MSL},
+    {"force_robustness", KK_DEBUG_FORCE_ROBUSTNESS},
++   {"force_per_vertex_buffer", KK_DEBUG_FORCE_PER_VERTEX_BUFFER},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+index d29718a26a0..228535bef43 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -12,6 +12,9 @@ enum kk_debug {
+    KK_DEBUG_MSL = 1ull << 1,
+    /* Forces robustness for all shaders */
+    KK_DEBUG_FORCE_ROBUSTNESS = 1ull << 2,
++   /* Passes the PerVertexKHR values of emulated shaders through memory, as
++    * without enough varying slots */
++   KK_DEBUG_FORCE_PER_VERTEX_BUFFER = 1ull << 3,
+ };
+ 
+ extern enum kk_debug kk_mesa_debug_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c
+new file mode 100644
+index 00000000000..8497032d5a6
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c
+@@ -0,0 +1,729 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_nir_lower_per_vertex.h"
++
++#include "kk_cmd_buffer.h"
++#include "kk_debug.h"
++
++#include "nir_builder.h"
++
++static bool
++is_per_vertex_input(nir_intrinsic_instr *intr)
++{
++   return intr->intrinsic == nir_intrinsic_load_per_vertex_input ||
++          intr->intrinsic == nir_intrinsic_load_input_vertex;
++}
++
++static unsigned
++io_location(nir_intrinsic_instr *intr, unsigned offset_src)
++{
++   return nir_intrinsic_io_semantics(intr).location +
++          nir_src_as_uint(intr->src[offset_src]);
++}
++
++static bool
++is_barycentric_coord(nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_barycentric_coord_pixel:
++   case nir_intrinsic_load_barycentric_coord_centroid:
++   case nir_intrinsic_load_barycentric_coord_sample:
++   case nir_intrinsic_load_barycentric_coord_at_sample:
++   case nir_intrinsic_load_barycentric_coord_at_offset:
++      return true;
++   default:
++      return false;
++   }
++}
++
++enum kk_barycentric_usage
++kk_nir_barycentric_usage(nir_shader *fs)
++{
++   bool persp = false, linear = false, exact = false;
++   nir_foreach_block(block, nir_shader_get_entrypoint(fs)) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (!is_barycentric_coord(intr))
++            continue;
++         if (nir_intrinsic_interp_mode(intr) == INTERP_MODE_NOPERSPECTIVE)
++            linear = true;
++         else
++            persp = true;
++         exact |= intr->intrinsic != nir_intrinsic_load_barycentric_coord_pixel;
++      }
++   }
++   if (!persp && !linear)
++      return KK_BARYCENTRIC_NONE;
++   return exact ? KK_BARYCENTRIC_EXACT : KK_BARYCENTRIC_PIXEL;
++}
++
++static void
++gather_flat_locations(nir_function_impl *impl, struct kk_per_vertex_map *map)
++{
++   uint64_t emulated = 0;
++   u_foreach_bit64(location, map->locations) {
++      for (unsigned v = 0u; v < 3u; ++v)
++         emulated |= BITFIELD64_BIT(map->slot[location][v]);
++   }
++   for (unsigned i = 0u; i < 2u; ++i) {
++      if (map->barycentric_slot[i])
++         emulated |= BITFIELD64_BIT(map->barycentric_slot[i]);
++   }
++   if (map->buffer_slot)
++      emulated |= BITFIELD64_BIT(map->buffer_slot);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_input)
++            continue;
++         unsigned location = io_location(intr, 0);
++         if (!(emulated & BITFIELD64_BIT(location)))
++            map->flat_locations |= BITFIELD64_BIT(location);
++      }
++   }
++}
++
++static bool
++alloc_slot(uint64_t *used, uint8_t *slot)
++{
++   for (unsigned s = VARYING_SLOT_VAR0; s <= VARYING_SLOT_VAR31; s++) {
++      if (!(*used & BITFIELD64_BIT(s))) {
++         *used |= BITFIELD64_BIT(s);
++         *slot = s;
++         return true;
++      }
++   }
++   return false;
++}
++
++static nir_def *
++load_per_vertex_value(nir_builder *b, nir_intrinsic_instr *intr,
++                      const struct kk_per_vertex_map *map)
++{
++   unsigned location = io_location(intr, 1);
++   nir_def *values[3];
++   for (unsigned v = 0u; v < 3u; ++v) {
++      values[v] = nir_load_input(
++         b, intr->def.num_components, intr->def.bit_size, nir_imm_int(b, 0),
++         .base = 0u, .component = nir_intrinsic_component(intr),
++         .dest_type = nir_intrinsic_dest_type(intr),
++         .io_semantics.location = map->slot[location][v],
++         .io_semantics.num_slots = 1u);
++   }
++
++   if (nir_src_is_const(intr->src[0]))
++      return values[MIN2(nir_src_as_uint(intr->src[0]), 2u)];
++
++   nir_def *vertex = intr->src[0].ssa;
++   return nir_bcsel(
++      b, nir_ieq_imm(b, vertex, 0), values[0],
++      nir_bcsel(b, nir_ieq_imm(b, vertex, 1), values[1], values[2]));
++}
++
++/* With the emulation each triangle corner has its own vertex shader
++ * invocation, which writes (1,0,0), (0,1,0) or (0,0,1). Interpolating that
++ * smooth or noperspective gives the barycentrics at any position Metal can
++ * interpolate at. */
++static nir_def *
++load_barycentric_value(nir_builder *b, nir_intrinsic_instr *intr,
++                       const struct kk_per_vertex_map *map)
++{
++   enum glsl_interp_mode mode = nir_intrinsic_interp_mode(intr);
++   bool linear = mode == INTERP_MODE_NOPERSPECTIVE;
++   if (!linear)
++      mode = INTERP_MODE_SMOOTH;
++
++   nir_def *bary;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_barycentric_coord_centroid:
++      bary = nir_load_barycentric_centroid(b, 32, .interp_mode = mode);
++      break;
++   case nir_intrinsic_load_barycentric_coord_sample:
++      bary = nir_load_barycentric_sample(b, 32, .interp_mode = mode);
++      break;
++   case nir_intrinsic_load_barycentric_coord_at_sample:
++      bary = nir_load_barycentric_at_sample(b, 32, intr->src[0].ssa,
++                                            .interp_mode = mode);
++      break;
++   case nir_intrinsic_load_barycentric_coord_at_offset:
++      bary = nir_load_barycentric_at_offset(b, 32, intr->src[0].ssa,
++                                            .interp_mode = mode);
++      break;
++   default:
++      bary = nir_load_barycentric_pixel(b, 32, .interp_mode = mode);
++      break;
++   }
++
++   return nir_load_interpolated_input(
++      b, 3, 32, bary, nir_imm_int(b, 0), .component = 0u,
++      .dest_type = nir_type_float32,
++      .io_semantics.location = map->barycentric_slot[linear],
++      .io_semantics.num_slots = 1u);
++}
++
++/* Byte offset of a PerVertexKHR location of a corner in the buffer of a
++ * primitive: corners one after the other, 16 bytes per location. */
++static unsigned
++buffer_offset(const struct kk_per_vertex_map *map, unsigned location,
++              unsigned corner)
++{
++   unsigned count = util_bitcount64(map->locations);
++   unsigned index = util_bitcount64(map->locations & BITFIELD64_MASK(location));
++   return (corner * count + index) * 16u;
++}
++
++static nir_def *
++load_per_vertex_buffer_value(nir_builder *b, nir_intrinsic_instr *intr,
++                             const struct kk_per_vertex_map *map)
++{
++   unsigned location = io_location(intr, 1);
++   nir_def *addr = nir_pack_64_2x32(
++      b, nir_load_input(b, 2, 32, nir_imm_int(b, 0), .base = 0u,
++                        .component = 0u, .dest_type = nir_type_uint32,
++                        .io_semantics.location = map->buffer_slot,
++                        .io_semantics.num_slots = 1u));
++   unsigned offset = nir_intrinsic_component(intr) * 4u;
++
++   nir_def *values[3];
++   for (unsigned v = 0u; v < 3u; ++v) {
++      nir_def *value = nir_build_load_global(
++         b, intr->def.num_components, 32,
++         nir_iadd_imm(b, addr, buffer_offset(map, location, v) + offset),
++         .align_mul = 4u);
++      values[v] = intr->def.bit_size == 32
++                     ? value
++                     : nir_u2uN(b, value, intr->def.bit_size);
++   }
++
++   if (nir_src_is_const(intr->src[0]))
++      return values[MIN2(nir_src_as_uint(intr->src[0]), 2u)];
++
++   nir_def *vertex = intr->src[0].ssa;
++   return nir_bcsel(
++      b, nir_ieq_imm(b, vertex, 0), values[0],
++      nir_bcsel(b, nir_ieq_imm(b, vertex, 1), values[1], values[2]));
++}
++
++/* Without a varying slot, barycentrics at other positions than the pixel
++ * center come from the native ones at the center, which are correct for the
++ * emulated draws because their corners keep the Vulkan order. Linear
++ * barycentrics are affine in screen space, and perspective ones are A / B
++ * with A = b * (1 / w) and B = 1 / w both affine, so the derivatives give
++ * them at any offset from the center. Metal's centroid is the center for
++ * full coverage and the lowest covered sample otherwise. */
++static nir_def *
++load_barycentric_from_center(nir_builder *b, nir_intrinsic_instr *intr,
++                             unsigned sample_count)
++{
++   bool linear = nir_intrinsic_interp_mode(intr) == INTERP_MODE_NOPERSPECTIVE;
++   nir_def *center = nir_load_barycentric_coord_pixel(
++      b, 32,
++      .interp_mode = linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH);
++
++   nir_def *offset;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_barycentric_coord_sample:
++      offset = nir_fadd_imm(b, nir_load_sample_pos(b), -0.5);
++      break;
++   case nir_intrinsic_load_barycentric_coord_at_sample:
++      offset = nir_fadd_imm(
++         b, nir_load_sample_pos_from_id(b, 32, intr->src[0].ssa), -0.5);
++      break;
++   case nir_intrinsic_load_barycentric_coord_at_offset:
++      offset = intr->src[0].ssa;
++      break;
++   case nir_intrinsic_load_barycentric_coord_centroid: {
++      if (sample_count <= 1u)
++         return center;
++      uint32_t all = BITFIELD_MASK(sample_count);
++      nir_def *mask = nir_iand_imm(b, nir_load_sample_mask_in(b), all);
++      nir_def *lowest = nir_fadd_imm(
++         b, nir_load_sample_pos_from_id(b, 32, nir_find_lsb(b, mask)), -0.5);
++      offset =
++         nir_bcsel(b, nir_ieq_imm(b, mask, all), nir_imm_vec2(b, 0, 0), lowest);
++      break;
++   }
++   default:
++      return center;
++   }
++
++   nir_def *dx = nir_channel(b, offset, 0);
++   nir_def *dy = nir_channel(b, offset, 1);
++   if (linear) {
++      return nir_fadd(b, center,
++                      nir_fadd(b, nir_fmul(b, nir_ddx_fine(b, center), dx),
++                               nir_fmul(b, nir_ddy_fine(b, center), dy)));
++   }
++
++   nir_def *inv_w = nir_channel(b, nir_load_frag_coord(b), 3);
++   nir_def *a = nir_fmul(b, center, inv_w);
++   a = nir_fadd(b, a,
++                nir_fadd(b, nir_fmul(b, nir_ddx_fine(b, a), dx),
++                         nir_fmul(b, nir_ddy_fine(b, a), dy)));
++   nir_def *w = nir_fadd(b, inv_w,
++                         nir_fadd(b, nir_fmul(b, nir_ddx_fine(b, inv_w), dx),
++                                  nir_fmul(b, nir_ddy_fine(b, inv_w), dy)));
++   return nir_fdiv(b, a, w);
++}
++
++bool
++kk_nir_lower_fs_per_vertex_inputs(nir_shader *fs, nir_shader *prev, bool force,
++                                  unsigned sample_count,
++                                  struct kk_per_vertex_map *map)
++{
++   memset(map, 0, sizeof(*map));
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(fs);
++   bool uses_barycentric[2] = {false, false};
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (is_per_vertex_input(intr))
++            map->locations |= BITFIELD64_BIT(io_location(intr, 1));
++         else if (is_barycentric_coord(intr))
++            uses_barycentric[nir_intrinsic_interp_mode(intr) ==
++                             INTERP_MODE_NOPERSPECTIVE] = true;
++      }
++   }
++
++   if (!map->locations && !force)
++      return nir_no_progress(impl);
++
++   nir_shader_gather_info(fs, impl);
++   nir_shader_gather_info(prev, nir_shader_get_entrypoint(prev));
++   uint64_t used =
++      fs->info.inputs_read | prev->info.outputs_written | map->locations;
++
++   bool ok = true;
++   u_foreach_bit64(location, map->locations) {
++      map->slot[location][0] = location;
++      ok &= alloc_slot(&used, &map->slot[location][1]);
++      ok &= alloc_slot(&used, &map->slot[location][2]);
++   }
++   for (unsigned i = 0u; i < 2u; ++i) {
++      if (uses_barycentric[i])
++         ok &= alloc_slot(&used, &map->barycentric_slot[i]);
++   }
++   if (!ok || KK_DEBUG(FORCE_PER_VERTEX_BUFFER)) {
++      uint64_t locations = map->locations;
++      memset(map, 0, sizeof(*map));
++      map->locations = locations;
++      map->buffer = true;
++      /* The PerVertexKHR locations are read from the buffer, so only the
++       * address needs a slot. */
++      used = (fs->info.inputs_read | prev->info.outputs_written) & ~locations;
++      if (locations && !alloc_slot(&used, &map->buffer_slot)) {
++         memset(map, 0, sizeof(*map));
++         map->out_of_slots = true;
++         return nir_no_progress(impl);
++      }
++   }
++
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         b.cursor = nir_before_instr(instr);
++         if (is_per_vertex_input(intr) && map->buffer) {
++            nir_def_replace(&intr->def,
++                            load_per_vertex_buffer_value(&b, intr, map));
++         } else if (is_per_vertex_input(intr)) {
++            nir_def_replace(&intr->def, load_per_vertex_value(&b, intr, map));
++         } else if (is_barycentric_coord(intr) && map->buffer) {
++            nir_def_replace(&intr->def, load_barycentric_from_center(
++                                           &b, intr, sample_count));
++         } else if (is_barycentric_coord(intr)) {
++            nir_def_replace(&intr->def, load_barycentric_value(&b, intr, map));
++         }
++      }
++   }
++
++   map->active = true;
++   gather_flat_locations(impl, map);
++   if (map->buffer) {
++      /* The native barycentrics at the pixel center stay */
++      for (unsigned i = 0u; i < 2u; ++i) {
++         if (uses_barycentric[i])
++            BITSET_SET(fs->info.system_values_read,
++                       i ? SYSTEM_VALUE_BARYCENTRIC_LINEAR_COORD
++                         : SYSTEM_VALUE_BARYCENTRIC_PERSP_COORD);
++      }
++   } else {
++      BITSET_CLEAR(fs->info.system_values_read,
++                   SYSTEM_VALUE_BARYCENTRIC_PERSP_COORD);
++      BITSET_CLEAR(fs->info.system_values_read,
++                   SYSTEM_VALUE_BARYCENTRIC_LINEAR_COORD);
++   }
++   return nir_progress(true, impl, nir_metadata_control_flow);
++}
++
++static nir_def *
++load_per_draw(nir_builder *b, unsigned bit_size, unsigned offset)
++{
++   nir_def *addr = nir_iadd_imm(b, nir_load_per_draw_ptr_kk(b, 1, 64), offset);
++   return nir_build_load_global_constant(b, 1, bit_size, addr,
++                                         .align_mul = bit_size / 8u,
++                                         .access = ACCESS_CAN_SPECULATE);
++}
++
++#define per_draw_offset(member) offsetof(struct kk_per_draw_data, member)
++
++/* Returns the Vulkan vertex index of the given position in the draw. Indexed
++ * draws are issued as non-indexed so the index buffer is read here. Like
++ * poly_load_index, out-of-bounds positions read the first element.
++ */
++static nir_def *
++vertex_index(nir_builder *b, nir_def *position, nir_def *index_addr,
++             nir_def *index_size, nir_def *index_count, nir_def *base_vertex)
++{
++   nir_def *indexed = nir_ine_imm(b, index_addr, 0);
++   nir_push_if(b, indexed);
++   nir_def *element = nir_bcsel(b, nir_uge(b, position, index_count),
++                                nir_imm_int(b, 0), position);
++   nir_def *addr =
++      nir_iadd(b, index_addr, nir_u2u64(b, nir_imul(b, element, index_size)));
++   nir_def *aligned = nir_iand_imm(b, addr, ~3ull);
++   nir_def *word =
++      nir_build_load_global_constant(b, 1, 32, aligned, .align_mul = 4u);
++   nir_def *shift = nir_imul_imm(b, nir_u2u32(b, nir_iand_imm(b, addr, 3)), 8);
++   word = nir_ushr(b, word, shift);
++   nir_def *mask =
++      nir_bcsel(b, nir_ieq_imm(b, index_size, 4), nir_imm_int(b, ~0),
++                nir_bcsel(b, nir_ieq_imm(b, index_size, 2),
++                          nir_imm_int(b, 0xffff), nir_imm_int(b, 0xff)));
++   nir_def *index = nir_iadd(b, nir_iand(b, word, mask), base_vertex);
++   nir_pop_if(b, NULL);
++   return nir_if_phi(b, index, position);
++}
++
++static bool
++is_side_effect(nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_store_global:
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++   case nir_intrinsic_image_store:
++   case nir_intrinsic_image_atomic:
++   case nir_intrinsic_image_atomic_swap:
++   case nir_intrinsic_bindless_image_store:
++   case nir_intrinsic_bindless_image_atomic:
++   case nir_intrinsic_bindless_image_atomic_swap:
++   case nir_intrinsic_store_clip_distance_kk:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static nir_def *
++load_param(nir_shader *nir, nir_instr *before, unsigned idx)
++{
++   nir_intrinsic_instr *param =
++      nir_intrinsic_instr_create(nir, nir_intrinsic_load_param);
++   nir_intrinsic_set_param_idx(param, idx);
++   param->num_components = 1;
++   nir_def_init(&param->instr, &param->def, 1, idx == 2u ? 64 : 32);
++   nir_instr_insert_before(before, &param->instr);
++   return &param->def;
++}
++
++/* Turns a copy of the vertex shader into one that only writes the outputs
++ * of a given triangle corner: its per-vertex outputs, and its flat outputs if
++ * it is the provoking corner. Parameter 0 is the vertex index, parameter 1 is
++ * non-zero for the provoking corner, parameter 2 is the buffer the per-vertex
++ * outputs are written to without varying slots for them, 0 if none.
++ */
++static void
++make_corner_template(nir_shader *nir, nir_function_impl *impl,
++                     const struct kk_per_vertex_map *map, unsigned corner)
++{
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++
++         if (intr->intrinsic == nir_intrinsic_load_vertex_id) {
++            nir_def_replace(&intr->def, load_param(nir, instr, 0));
++         } else if (intr->intrinsic == nir_intrinsic_store_output) {
++            unsigned location = io_location(intr, 1);
++            if ((map->locations & BITFIELD64_BIT(location)) && map->buffer) {
++               nir_def *buffer = load_param(nir, instr, 2);
++               nir_builder b = nir_builder_at(nir_before_instr(instr));
++               nir_def *value = intr->src[0].ssa;
++               if (value->bit_size != 32)
++                  value = nir_u2u32(&b, value);
++               unsigned offset = buffer_offset(map, location, corner) +
++                                 nir_intrinsic_component(intr) * 4u;
++               nir_push_if(&b, nir_ine_imm(&b, buffer, 0));
++               nir_build_store_global(
++                  &b, value, nir_iadd_imm(&b, buffer, offset),
++                  .write_mask = nir_intrinsic_write_mask(intr),
++                  .align_mul = 4u);
++               nir_pop_if(&b, NULL);
++               nir_instr_remove(instr);
++            } else if (map->locations & BITFIELD64_BIT(location)) {
++               nir_io_semantics io = nir_intrinsic_io_semantics(intr);
++               io.location = map->slot[location][corner];
++               io.num_slots = 1u;
++               nir_intrinsic_set_io_semantics(intr, io);
++               nir_builder b = nir_builder_at(nir_before_instr(instr));
++               nir_src_rewrite(&intr->src[1], nir_imm_int(&b, 0));
++            } else if (map->flat_locations & BITFIELD64_BIT(location)) {
++               nir_def *provoking = load_param(nir, instr, 1);
++               nir_builder b = nir_builder_at(nir_before_instr(instr));
++               nir_push_if(&b, nir_ine_imm(&b, provoking, 0));
++               nir_instr_remove(instr);
++               nir_builder_instr_insert(&b, instr);
++               nir_pop_if(&b, NULL);
++            } else {
++               nir_instr_remove(instr);
++            }
++         } else if (is_side_effect(intr)) {
++            if (nir_intrinsic_infos[intr->intrinsic].has_dest) {
++               nir_builder b = nir_builder_at(nir_before_instr(instr));
++               nir_def_replace(
++                  &intr->def,
++                  nir_undef(&b, intr->def.num_components, intr->def.bit_size));
++            } else {
++               nir_instr_remove(instr);
++            }
++         }
++      }
++   }
++}
++
++struct topology_values {
++   nir_def *points, *lines, *line_strip, *triangles, *triangle_strip,
++      *triangle_fan;
++};
++
++static nir_def *
++select_by_topology(nir_builder *b, nir_def *topology,
++                   const struct topology_values *v)
++{
++   nir_def *r = v->triangles;
++   r = nir_bcsel(b, nir_ieq_imm(b, topology, MESA_PRIM_TRIANGLE_STRIP),
++                 v->triangle_strip, r);
++   r = nir_bcsel(b, nir_ieq_imm(b, topology, MESA_PRIM_TRIANGLE_FAN),
++                 v->triangle_fan, r);
++   r = nir_bcsel(b, nir_ieq_imm(b, topology, MESA_PRIM_POINTS), v->points, r);
++   r = nir_bcsel(b, nir_ieq_imm(b, topology, MESA_PRIM_LINES), v->lines, r);
++   r = nir_bcsel(b, nir_ieq_imm(b, topology, MESA_PRIM_LINE_STRIP),
++                 v->line_strip, r);
++   return r;
++}
++
++bool
++kk_nir_lower_vs_per_vertex_outputs(nir_shader *nir,
++                                   const struct kk_per_vertex_map *map)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   if (!map || !map->active)
++      return nir_no_progress(impl);
++
++   nir_function *corner_function = nir_function_create(nir, "kk_vs_corner");
++   corner_function->num_params = 3;
++   corner_function->params = rzalloc_array(nir, nir_parameter, 3);
++   for (unsigned i = 0u; i < 3u; ++i)
++      corner_function->params[i] =
++         (nir_parameter){.num_components = 1, .bit_size = i == 2u ? 64 : 32};
++
++   nir_function_impl *templates[3];
++   for (unsigned v = 0u; v < 3u; ++v) {
++      templates[v] = nir_function_impl_clone(nir, impl);
++      templates[v]->function = corner_function;
++      make_corner_template(nir, templates[v], map, v);
++   }
++
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_def *hw_vertex_load = nir_load_vertex_id(&b);
++   nir_def *hw_vertex_id = hw_vertex_load;
++   nir_def *index_addr =
++      load_per_draw(&b, 64, per_draw_offset(per_vertex_index_addr));
++   nir_def *index_size =
++      load_per_draw(&b, 32, per_draw_offset(per_vertex_index_size));
++   nir_def *index_count =
++      load_per_draw(&b, 32, per_draw_offset(per_vertex_index_count));
++   nir_def *first_vertex =
++      load_per_draw(&b, 32, per_draw_offset(per_vertex_first_vertex));
++   nir_def *base_vertex =
++      load_per_draw(&b, 32, per_draw_offset(per_vertex_base_vertex));
++   nir_def *topology =
++      load_per_draw(&b, 32, per_draw_offset(per_vertex_topology));
++   nir_def *provoking_last = nir_ine_imm(
++      &b, load_per_draw(&b, 32, per_draw_offset(provoking_last)), 0);
++
++   /* Indirect draws: firstVertex/firstIndex and vertexOffset are at the same
++    * place in both command layouts. */
++   nir_def *indirect =
++      load_per_draw(&b, 64, per_draw_offset(per_vertex_indirect_addr));
++   nir_push_if(&b, nir_ine_imm(&b, indirect, 0));
++   nir_def *indirect_first = nir_build_load_global_constant(
++      &b, 1, 32, nir_iadd_imm(&b, indirect, 8), .align_mul = 4u);
++   nir_def *indirect_base =
++      nir_bcsel(&b, nir_ine_imm(&b, index_addr, 0),
++                nir_build_load_global_constant(
++                   &b, 1, 32, nir_iadd_imm(&b, indirect, 12), .align_mul = 4u),
++                nir_imm_int(&b, 0));
++   nir_pop_if(&b, NULL);
++   first_vertex = nir_if_phi(&b, indirect_first, first_vertex);
++   base_vertex = nir_if_phi(&b, indirect_base, base_vertex);
++
++   /* Original indirect commands start at their first vertex or index, plus
++    * the vertex offset for indexed ones. */
++   nir_def *raw = nir_ine_imm(
++      &b, load_per_draw(&b, 32, per_draw_offset(per_vertex_raw_indirect)), 0);
++   hw_vertex_id = nir_bcsel(
++      &b, raw,
++      nir_isub(&b, nir_isub(&b, hw_vertex_id, first_vertex), base_vertex),
++      hw_vertex_id);
++
++   /* The draw is a non-indexed point, line or triangle list starting at
++    * vertex 0. */
++   nir_def *one = nir_imm_int(&b, 1);
++   nir_def *two = nir_imm_int(&b, 2);
++   nir_def *three = nir_imm_int(&b, 3);
++   nir_def *prim_vertices = select_by_topology(
++      &b, topology,
++      &(struct topology_values){one, two, two, three, three, three});
++   nir_def *triangle = nir_udiv(&b, hw_vertex_id, prim_vertices);
++   nir_def *corner = nir_umod(&b, hw_vertex_id, prim_vertices);
++   nir_def *odd = nir_ine_imm(&b, nir_iand_imm(&b, triangle, 1), 0);
++   nir_def *t1 = nir_iadd_imm(&b, triangle, 1);
++   nir_def *t2 = nir_iadd_imm(&b, triangle, 2);
++   nir_def *zero = nir_imm_int(&b, 0);
++
++   /* Vertex order of the "Barycentric Interpolation" section, which depends
++    * on the provoking vertex mode for strips and fans. */
++   nir_def *list_base = nir_imul_imm(&b, triangle, 3);
++   nir_def *strip_first[3] = {triangle, nir_bcsel(&b, odd, t2, t1),
++                              nir_bcsel(&b, odd, t1, t2)};
++   nir_def *strip_last[3] = {nir_bcsel(&b, odd, t1, triangle),
++                             nir_bcsel(&b, odd, triangle, t1), t2};
++   nir_def *strip[3];
++   for (unsigned v = 0u; v < 3u; ++v)
++      strip[v] = nir_bcsel(&b, provoking_last, strip_last[v], strip_first[v]);
++   nir_def *fan[3] = {nir_bcsel(&b, provoking_last, zero, t1),
++                      nir_bcsel(&b, provoking_last, t1, t2),
++                      nir_bcsel(&b, provoking_last, t2, zero)};
++
++   /* Points and lines repeat their last vertex. */
++   nir_def *line_base = nir_imul_imm(&b, triangle, 2);
++   nir_def *indices[3];
++   for (unsigned v = 0u; v < 3u; ++v) {
++      unsigned line_vertex = MIN2(v, 1u);
++      nir_def *position =
++         select_by_topology(&b, topology,
++                            &(struct topology_values){
++                               triangle,
++                               nir_iadd_imm(&b, line_base, line_vertex),
++                               nir_iadd_imm(&b, triangle, line_vertex),
++                               nir_iadd_imm(&b, list_base, v),
++                               strip[v],
++                               fan[v],
++                            });
++      indices[v] =
++         vertex_index(&b, nir_iadd(&b, first_vertex, position), index_addr,
++                      index_size, index_count, base_vertex);
++   }
++   nir_def *own_index = nir_bcsel(
++      &b, nir_ieq_imm(&b, corner, 0), indices[0],
++      nir_bcsel(&b, nir_ieq_imm(&b, corner, 1), indices[1], indices[2]));
++
++   /* With this order the Vulkan provoking vertex is always the first or the
++    * last corner of the emitted primitive. */
++   nir_def *provoking_corner =
++      nir_bcsel(&b, provoking_last, nir_iadd_imm(&b, prim_vertices, -1), zero);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic == nir_intrinsic_load_vertex_id &&
++             &intr->def != hw_vertex_load) {
++            nir_def_replace(&intr->def, own_index);
++         } else if (intr->intrinsic == nir_intrinsic_store_output &&
++                    ((map->locations | map->flat_locations) &
++                     BITFIELD64_BIT(io_location(intr, 1)))) {
++            nir_instr_remove(instr);
++         }
++      }
++   }
++
++   b.cursor = nir_after_impl(impl);
++
++   /* Without varying slots for them, the first corner allocates the buffer
++    * the per-vertex outputs of all corners go to. Its flat address output
++    * is the one Metal rasterizes, the other corners write 0. If the heap is
++    * full, the values go to its start and are wrong. */
++   nir_def *buffer = nir_imm_int64(&b, 0);
++   if (map->buffer && map->locations) {
++      unsigned size = 3u * util_bitcount64(map->locations) * 16u;
++      nir_def *heap = load_per_draw(&b, 64, per_draw_offset(per_vertex_heap));
++      nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, corner, 0),
++                               nir_ine_imm(&b, heap, 0)));
++      nir_def *bottom = nir_global_atomic(
++         &b, 32, nir_iadd_imm(&b, heap, offsetof(struct poly_heap, bottom)),
++         nir_imm_int(&b, size + 16u), .atomic_op = nir_atomic_op_iadd);
++      nir_def *offset = nir_iand_imm(&b, nir_iadd_imm(&b, bottom, 15), ~15u);
++      nir_def *heap_size = nir_build_load_global(
++         &b, 1, 32, nir_iadd_imm(&b, heap, offsetof(struct poly_heap, size)),
++         .align_mul = 4u);
++      offset =
++         nir_bcsel(&b, nir_ult(&b, heap_size, nir_iadd_imm(&b, offset, size)),
++                   nir_imm_int(&b, 0), offset);
++      nir_def *base = nir_build_load_global(
++         &b, 1, 64, nir_iadd_imm(&b, heap, offsetof(struct poly_heap, base)),
++         .align_mul = 8u);
++      nir_def *allocated = nir_iadd(&b, base, nir_u2u64(&b, offset));
++      nir_pop_if(&b, NULL);
++      buffer = nir_if_phi(&b, allocated, buffer);
++
++      nir_store_output(&b, nir_unpack_64_2x32(&b, buffer), nir_imm_int(&b, 0),
++                       .base = 0u, .range = 1u, .write_mask = 0x3,
++                       .component = 0u, .src_type = nir_type_uint32,
++                       .io_semantics.location = map->buffer_slot,
++                       .io_semantics.num_slots = 1u);
++   }
++
++   nir_def *basis = nir_vec3(&b, nir_b2f32(&b, nir_ieq_imm(&b, corner, 0)),
++                             nir_b2f32(&b, nir_ieq_imm(&b, corner, 1)),
++                             nir_b2f32(&b, nir_ieq_imm(&b, corner, 2)));
++   for (unsigned i = 0u; i < 2u; ++i) {
++      if (!map->barycentric_slot[i])
++         continue;
++      nir_store_output(&b, basis, nir_imm_int(&b, 0), .base = 0u, .range = 1u,
++                       .write_mask = 0x7, .component = 0u,
++                       .src_type = nir_type_float32,
++                       .io_semantics.location = map->barycentric_slot[i],
++                       .io_semantics.num_slots = 1u);
++   }
++   for (unsigned v = 0u; v < 3u; ++v) {
++      nir_def *params[3] = {
++         indices[v],
++         nir_b2i32(&b, nir_ieq_imm(&b, provoking_corner, v)),
++         buffer,
++      };
++      nir_inline_function_impl(&b, templates[v], params, NULL);
++   }
++   nir_remove_non_entrypoints(nir);
++   nir_index_ssa_defs(impl);
++
++   nir->info.outputs_written = 0;
++   nir_progress(true, impl, nir_metadata_none);
++   nir_shader_gather_info(nir, impl);
++   return true;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h
+new file mode 100644
+index 00000000000..a8414752ade
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h
+@@ -0,0 +1,62 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "nir.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Metal has no way to read the values of the individual vertices of a
++ * primitive in the fragment shader. They are emulated by running the vertex
++ * shader for all three corners of the triangle and passing the results as
++ * flat varyings.
++ */
++struct kk_per_vertex_map {
++   /* Emulation is active: draws are issued as non-indexed triangle lists with
++    * one vertex shader invocation per triangle corner. */
++   bool active;
++   /* Varying slots read with PerVertexKHR by the fragment shader. */
++   uint64_t locations;
++   /* Flat varying slots, written with the provoking vertex value. */
++   uint64_t flat_locations;
++   /* Flat slot holding the value of vertex N for each location. */
++   uint8_t slot[VARYING_SLOT_MAX][3];
++   /* Smooth and noperspective slots replacing the barycentric built-ins, 0
++    * if unused. */
++   uint8_t barycentric_slot[2];
++   /* Not enough free varying slots for the emulation: PerVertexKHR values go
++    * through a heap buffer instead, whose address is in buffer_slot, and the
++    * barycentrics are evaluated from the native ones at the pixel center. */
++   bool buffer;
++   uint8_t buffer_slot;
++   /* The fragment shader needs the emulation, but not even the buffer
++    * address fits in the varying slots. */
++   bool out_of_slots;
++};
++
++enum kk_barycentric_usage {
++   KK_BARYCENTRIC_NONE,
++   /* Evaluated at the pixel center only: native Metal works. */
++   KK_BARYCENTRIC_PIXEL,
++   /* Sample, centroid or offset: needs the emulation. */
++   KK_BARYCENTRIC_EXACT,
++};
++
++enum kk_barycentric_usage kk_nir_barycentric_usage(nir_shader *fs);
++
++bool kk_nir_lower_fs_per_vertex_inputs(nir_shader *fs, nir_shader *prev,
++                                       bool force, unsigned sample_count,
++                                       struct kk_per_vertex_map *map);
++
++bool kk_nir_lower_vs_per_vertex_outputs(nir_shader *vs,
++                                        const struct kk_per_vertex_map *map);
++
++#ifdef __cplusplus
++} /* extern C */
++#endif
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index a6e4a1ca726..99b1fed7d65 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -144,6 +144,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       /* Optional extensions */
+       .KHR_calibrated_timestamps = true,
+       .KHR_deferred_host_operations = true,
++      .KHR_fragment_shader_barycentric =
++         mtl_device_supports_shader_barycentric_coordinates(
++            pdev->mtl_dev_handle),
+       .KHR_maintenance7 = true,
+       .KHR_maintenance8 = true,
+       .KHR_maintenance9 = true,
+@@ -363,6 +366,10 @@ kk_get_device_features(
+       /* VK_EXT_mutable_descriptor_type */
+       .mutableDescriptorType = true,
+ 
++      /* VK_KHR_fragment_shader_barycentric */
++      .fragmentShaderBarycentric =
++         supported_extensions->KHR_fragment_shader_barycentric,
++
+       /* VK_KHR_maintenance7 */
+       .maintenance7 = true,
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 5d47d73d5b1..6fb5a1d5535 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -13,6 +13,7 @@
+ #include "kk_device.h"
+ #include "kk_format.h"
+ #include "kk_instance.h"
++#include "kk_nir_lower_per_vertex.h"
+ #include "kk_nir_lower_vbo.h"
+ #include "kk_physical_device.h"
+ #include "kk_sampler.h"
+@@ -109,8 +110,32 @@ has_static_depth_stencil_state(const struct vk_graphics_pipeline_state *state)
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK));
+ }
+ 
++static bool
++kk_state_strip_fan_or_adjacency(const struct vk_graphics_pipeline_state *state)
++{
++   VkPrimitiveTopology topology = state->ia->primitive_topology;
++   return BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
++          topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
++          topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
++          topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
++          topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
++          topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY ||
++          topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
++}
++
++static bool
++kk_state_provoking_last(const struct vk_graphics_pipeline_state *state)
++{
++   return !state->rs ||
++          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) ||
++          state->rs->provoking_vertex ==
++             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++}
++
+ struct kk_vs_key {
+    bool is_points;
++   bool strip_fan_or_adjacency;
++   bool provoking_last;
+    struct vk_vertex_input_state vi;
+ };
+ 
+@@ -121,6 +146,8 @@ kk_populate_vs_key(struct kk_vs_key *key,
+    memset(key, 0, sizeof(*key));
+    key->is_points =
+       (state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
++   key->strip_fan_or_adjacency = kk_state_strip_fan_or_adjacency(state);
++   key->provoking_last = kk_state_provoking_last(state);
+    key->vi = *state->vi;
+ }
+ 
+@@ -501,6 +528,43 @@ lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
+    return true;
+ }
+ 
++static bool
++fs_reads_flat_inputs(nir_shader *nir)
++{
++   nir_foreach_shader_in_variable(var, nir) {
++      if (var->data.interpolation == INTERP_MODE_FLAT && !var->data.per_vertex)
++         return true;
++   }
++   return false;
++}
++
++static bool
++interpolates_off_center(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
++      return false;
++   nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
++   if (bary->intrinsic != nir_intrinsic_load_barycentric_pixel)
++      *(bool *)data = true;
++   return false;
++}
++
++/* Metal merges triangles sharing vertices, which also affects inputs
++ * evaluated at sample, centroid or offset positions on shared edges. */
++static bool
++fs_needs_unmerged_triangles(nir_shader *nir)
++{
++   if (nir->info.fs.needs_full_quad_helper_invocations ||
++       nir->info.fs.needs_coarse_quad_helper_invocations ||
++       nir->info.fs.uses_sample_shading)
++      return true;
++
++   bool off_center = false;
++   nir_shader_intrinsics_pass(nir, interpolates_off_center, nir_metadata_all,
++                              &off_center);
++   return off_center;
++}
++
+ static void
+ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+             const struct vk_graphics_pipeline_state *state)
+@@ -579,8 +643,7 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+    }
+    /* Check https://github.com/KhronosGroup/Vulkan-Portability/issues/54 for
+     * explanation on why we need this. */
+-   else if (nir->info.fs.needs_full_quad_helper_invocations ||
+-            nir->info.fs.needs_coarse_quad_helper_invocations) {
++   else if (fs_needs_unmerged_triangles(nir)) {
+       struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+       /* Metal by default merges triangles which results in incorrect edges, see
+@@ -899,14 +962,16 @@ gather_vs_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ }
+ 
+ static bool
+-fs_uses_flat_varying(nir_shader *nir)
++fs_uses_flat_varying(nir_shader *nir, uint64_t ignored_locations)
+ {
+    nir_foreach_function_impl(impl, nir) {
+       nir_foreach_block_safe(block, impl) {
+          nir_foreach_instr_safe(instr, block) {
+             if (instr->type == nir_instr_type_intrinsic) {
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-               if (intr->intrinsic == nir_intrinsic_load_input)
++               if (intr->intrinsic == nir_intrinsic_load_input &&
++                   !(ignored_locations &
++                     BITFIELD64_BIT(nir_intrinsic_io_semantics(intr).location)))
+                   return true;
+             }
+          }
+@@ -931,7 +996,7 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
+        * which is not a valid Metal layout */
+       if (nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_NONE)
+          nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+-      shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(nir);
++      shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(nir, 0);
+    } else if (nir->info.stage == MESA_SHADER_COMPUTE) {
+       shader->info.cs.local_size.x = nir->info.workgroup_size[0];
+       shader->info.cs.local_size.y = nir->info.workgroup_size[1];
+@@ -966,6 +1031,12 @@ modify_nir_info(nir_shader *nir)
+                    SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID);
+       BITSET_CLEAR(nir->info.system_values_read,
+                    SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE);
++
++      /* Perspective [[barycentric_coord]] returns wrong values unless
++       * [[position]] is also declared. */
++      if (BITSET_TEST(nir->info.system_values_read,
++                      SYSTEM_VALUE_BARYCENTRIC_PERSP_COORD))
++         BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+    }
+ }
+ 
+@@ -1058,6 +1129,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+                   struct kk_shader *prev_stage,
+                   const struct vk_pipeline_robustness_state *robustness,
+                   const struct vk_graphics_pipeline_state *state,
++                  const struct kk_per_vertex_map *per_vertex_map,
+                   const VkAllocationCallbacks *pAllocator,
+                   struct kk_shader **shader_out, bool apply_wa19)
+ {
+@@ -1077,6 +1149,23 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+    }
+ 
+    gather_shader_info(shader, nir, state);
++   if (stage == MESA_SHADER_FRAGMENT && per_vertex_map &&
++       per_vertex_map->active) {
++      /* The emulated per-vertex values and flat values are identical for all
++       * vertices of a primitive, so they don't depend on the provoking
++       * vertex. */
++      uint64_t emulated = per_vertex_map->flat_locations;
++      u_foreach_bit64(location, per_vertex_map->locations) {
++         for (unsigned v = 0u; v < 3u; ++v)
++            emulated |= BITFIELD64_BIT(per_vertex_map->slot[location][v]);
++      }
++      if (per_vertex_map->buffer_slot)
++         emulated |= BITFIELD64_BIT(per_vertex_map->buffer_slot);
++      shader->info.fs.emulates_per_vertex_inputs = true;
++      shader->info.fs.per_vertex_uses_heap =
++         per_vertex_map->buffer && per_vertex_map->locations;
++      shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(nir, emulated);
++   }
+ 
+    unsigned num_cull_distances =
+       prev_stage ? prev_stage->info.num_cull_distances : 0;
+@@ -1105,11 +1194,18 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+          memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+          nir->xfb_info = NULL;
+          NIR_PASS(_, nir, poly_nir_lower_sw_vs);
+-      } else
++      } else {
+          /* Metal's instance_id contains base_instance. When the emulation path
+           * is taken, since we launch compute, they correctly get translated.
+           * For the non-emulated path we need to subtract base_instance... */
+          NIR_PASS(_, nir, msl_nir_lower_instance_id);
++
++         bool progress = false;
++         NIR_PASS(progress, nir, kk_nir_lower_vs_per_vertex_outputs,
++                  per_vertex_map);
++         if (progress)
++            shader->info.uses_per_draw_data = true;
++      }
+    } else if (stage == MESA_SHADER_TESS_CTRL) {
+       /* TODO_KOSMICKRISP: Poly lowering breaks with vectorized I/O less than
+        * 32-bit, which we support. Lower TCS inputs & outputs to scalar. */
+@@ -1152,6 +1248,12 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+          nir->info.stage = MESA_SHADER_COMPUTE;
+          memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+          nir->xfb_info = NULL;
++      } else {
++         bool progress = false;
++         NIR_PASS(progress, nir, kk_nir_lower_vs_per_vertex_outputs,
++                  per_vertex_map);
++         if (progress)
++            shader->info.uses_per_draw_data = true;
+       }
+    } else if (stage == MESA_SHADER_GEOMETRY) {
+       /* TODO_KOSMICKRISP: Poly lowering breaks with vectorized I/O less than
+@@ -1181,6 +1283,12 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+ 
+       kk_lower_hw_vs(nir, state, shader->info.gs.mode == MESA_PRIM_POINTS);
+       msl_nir_lower_clip_cull_distance(nir, 0);
++
++      bool progress = false;
++      NIR_PASS(progress, nir, kk_nir_lower_vs_per_vertex_outputs,
++               per_vertex_map);
++      if (progress)
++         shader->info.uses_per_draw_data = true;
+       /* Descriptors were lowered with the GS, this lowers the system values
+        * the hardware vertex lowering added */
+       NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL);
+@@ -1216,8 +1324,8 @@ kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
+ 
+    struct kk_shader *shader = NULL;
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+-   VkResult result =
+-      kk_compile_shader(dev, nir, NULL, &rs_none, NULL, alloc, &shader, false);
++   VkResult result = kk_compile_shader(dev, nir, NULL, &rs_none, NULL, NULL,
++                                       alloc, &shader, false);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -1719,6 +1827,31 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    nir_shader *nir_shaders[shader_count + 1u];
+    struct kk_shader *shaders[shader_count + 1u];
+ 
++   /* Barycentrics of strips, fans and adjacency primitives, including the
++    * strips a GS outputs, need the emulated draw path so their vertex order
++    * follows the provoking vertex mode like PerVertexKHR inputs. So do flat
++    * inputs with last-vertex provoking: the unroll that emulates it rotates the
++    * primitives, which reorders native barycentrics.
++    */
++   bool force_per_vertex = false;
++   if (state && state->ia &&
++       infos[shader_count - 1u].stage == MESA_SHADER_FRAGMENT) {
++      nir_shader *fs = infos[shader_count - 1u].nir;
++      enum kk_barycentric_usage usage = kk_nir_barycentric_usage(fs);
++      /* A GS outputs points, line strips or triangle strips */
++      nir_shader *gs = shader_count >= 2u && infos[shader_count - 2u].stage ==
++                                                MESA_SHADER_GEOMETRY
++                          ? infos[shader_count - 2u].nir
++                          : NULL;
++      bool reordered = gs ? gs->info.gs.output_primitive != MESA_PRIM_POINTS
++                          : kk_state_strip_fan_or_adjacency(state);
++      bool provoking_last = kk_state_provoking_last(state);
++      force_per_vertex =
++         usage == KK_BARYCENTRIC_EXACT ||
++         (usage == KK_BARYCENTRIC_PIXEL &&
++          (reordered || (provoking_last && fs_reads_flat_inputs(fs))));
++   }
++
+    /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
+     * optimization. */
+    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
+@@ -1771,11 +1904,30 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+                          UINT32_MAX, nir_opts, NULL, NULL);
+ 
++   struct kk_per_vertex_map per_vertex_map = {0};
++   if (state && total_shaders >= 2u &&
++       nir_shaders[total_shaders - 1u]->info.stage == MESA_SHADER_FRAGMENT &&
++       (nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_VERTEX ||
++        nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_TESS_EVAL ||
++        nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_GEOMETRY))
++      NIR_PASS(
++         _, nir_shaders[total_shaders - 1u], kk_nir_lower_fs_per_vertex_inputs,
++         nir_shaders[total_shaders - 2u], force_per_vertex,
++         state->ms ? state->ms->rasterization_samples : 1u, &per_vertex_map);
++
++   if (per_vertex_map.out_of_slots) {
++      for (uint32_t i = 0; i < total_shaders; i++)
++         ralloc_free(nir_shaders[i]);
++      memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
++      return vk_errorf(dev, VK_ERROR_UNKNOWN,
++                       "Out of varying slots for barycentric emulation");
++   }
++
+    for (uint32_t i = 0; i < total_shaders; i++) {
+       struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;
+-      result =
+-         kk_compile_shader(dev, nir_shaders[i], prev_stage, vertex_robustness,
+-                           state, pAllocator, &shaders[i], apply_wa19);
++      result = kk_compile_shader(dev, nir_shaders[i], prev_stage,
++                                 vertex_robustness, state, &per_vertex_map,
++                                 pAllocator, &shaders[i], apply_wa19);
+ 
+       if (result != VK_SUCCESS) {
+          /* Clean up all the shaders before this point */
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index b6039438e5c..802c09852c0 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -105,6 +105,9 @@ struct kk_shader_info {
+ 
+       struct {
+          bool uses_flat_varyings;
++         bool emulates_per_vertex_inputs;
++         /* PerVertexKHR values go through a heap buffer */
++         bool per_vertex_uses_heap;
+       } fs;
+ 
+       struct {
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 6f848f902c8..7692f85257f 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -94,6 +94,8 @@ kk_files = files(
+   'kk_nir_lower_multiview.c',
+   'kk_nir_lower_null_images.c',
+   'kk_nir_lower_textures.c',
++  'kk_nir_lower_per_vertex.c',
++  'kk_nir_lower_per_vertex.h',
+   'kk_nir_lower_vbo.h',
+   'kk_nir_lower_vbo.c',
+   'kk_physical_device.h',

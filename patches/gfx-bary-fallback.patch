@@ -1,0 +1,188 @@
+diff --git a/src/shader_recompiler/frontend/translate/translate.cpp b/src/shader_recompiler/frontend/translate/translate.cpp
+index 2004bba5..a526a19e 100644
+--- a/src/shader_recompiler/frontend/translate/translate.cpp
++++ b/src/shader_recompiler/frontend/translate/translate.cpp
+@@ -173,6 +173,10 @@ void Translator::EmitPrologue(IR::Block* first_block) {
+                 if (profile.supports_amd_shader_explicit_vertex_parameter ||
+                     profile.supports_fragment_shader_barycentric) {
+                     ir.SetVectorReg(IR::VectorReg(vreg), ir.GetAttribute(attrib, comp));
++                } else {
++                    const bool is_inv_w =
++                        attrib == IR::Attribute::BaryCoordPullModel && comp == 2;
++                    ir.SetVectorReg(IR::VectorReg(vreg), ir.Imm32(is_inv_w ? 1.0f : 0.0f));
+                 }
+             });
+         const auto addr_flags = runtime_info.hw.fs.addr_flags;
+diff --git a/src/shader_recompiler/frontend/translate/vector_interpolation.cpp b/src/shader_recompiler/frontend/translate/vector_interpolation.cpp
+index e7f02d1a..6fdaa67f 100644
+--- a/src/shader_recompiler/frontend/translate/vector_interpolation.cpp
++++ b/src/shader_recompiler/frontend/translate/vector_interpolation.cpp
+@@ -117,7 +117,14 @@ void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
+         SetDst(inst.dst[0], result);
+     } else {
+         interp.primary = Qualifier::Flat;
+-        SetDst(inst.dst[0], ir.GetAttribute(attrib, inst.control.vintrp.chan));
++        IR::F32 result = ir.GetAttribute(attrib, inst.control.vintrp.chan);
++        if (src_select != 2) {
++            info.fs_manual_interp_mask |= 1u << attr_index;
++            if (!attr.IsPassthrough()) {
++                result = ir.Imm32(0.0f);
++            }
++        }
++        SetDst(inst.dst[0], result);
+     }
+ }
+ 
+diff --git a/src/shader_recompiler/info.h b/src/shader_recompiler/info.h
+index c88d0c72..c656ba87 100644
+--- a/src/shader_recompiler/info.h
++++ b/src/shader_recompiler/info.h
+@@ -168,6 +168,7 @@ struct Info : InfoPersistent {
+     bool has_movrel{};
+ 
+     std::array<Interpolation, IR::NumParams> fs_interpolation{};
++    u32 fs_manual_interp_mask{};
+ 
+     Info() = default;
+     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
+diff --git a/src/shader_recompiler/recompiler.cpp b/src/shader_recompiler/recompiler.cpp
+index 9f7de5ef..fd050005 100644
+--- a/src/shader_recompiler/recompiler.cpp
++++ b/src/shader_recompiler/recompiler.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
++#include <string>
+ #include <unordered_map>
+ 
+ #include "common/logging/classes.h"
+@@ -138,6 +140,106 @@ IR::Program CloneProgram(const IR::Program& program, Pools& pools) {
+     return new_program;
+ }
+ 
++static void ClassifyManualInterpolation(IR::Program& program) {
++    Info& info = program.info;
++    if (info.sw_stage != SwStage::Fragment || info.fs_manual_interp_mask == 0) {
++        return;
++    }
++    std::unordered_map<const IR::Inst*, u32> float_view;
++    std::unordered_map<const IR::Inst*, u32> int_view;
++    u32 packed_mask = 0;
++    std::array<std::string, IR::NumParams> packed_reason;
++    const auto merge = [](std::unordered_map<const IR::Inst*, u32>& map, const IR::Inst* inst,
++                          u32 mask) {
++        u32& entry = map[inst];
++        const bool changed = (entry | mask) != entry;
++        entry |= mask;
++        return changed;
++    };
++    const auto mask_of = [](const std::unordered_map<const IR::Inst*, u32>& map,
++                            const IR::Value& value) {
++        const IR::Inst* inst = value.TryInst();
++        if (!inst) {
++            return 0u;
++        }
++        const auto it = map.find(inst);
++        return it == map.end() ? 0u : it->second;
++    };
++    bool changed = true;
++    for (u32 iteration = 0; changed && iteration < 16; ++iteration) {
++        changed = false;
++        for (const IR::Block* block : program.blocks) {
++            for (const IR::Inst& inst : block->Instructions()) {
++                switch (inst.GetOpcode()) {
++                case IR::Opcode::GetAttribute: {
++                    const IR::Attribute attribute = inst.Arg(0).Attribute();
++                    if (IR::IsParam(attribute)) {
++                        const u32 index = u32(attribute) - u32(IR::Attribute::Param0);
++                        const u32 bit = 1u << index;
++                        if (info.fs_manual_interp_mask & bit) {
++                            changed |= merge(float_view, &inst, bit);
++                        }
++                    }
++                    break;
++                }
++                case IR::Opcode::Phi:
++                    for (size_t i = 0; i < inst.NumArgs(); ++i) {
++                        changed |= merge(float_view, &inst, mask_of(float_view, inst.Arg(i)));
++                        changed |= merge(int_view, &inst, mask_of(int_view, inst.Arg(i)));
++                    }
++                    break;
++                case IR::Opcode::SelectF32:
++                    changed |= merge(float_view, &inst, mask_of(float_view, inst.Arg(1)));
++                    changed |= merge(float_view, &inst, mask_of(float_view, inst.Arg(2)));
++                    break;
++                case IR::Opcode::SelectU32:
++                    changed |= merge(int_view, &inst, mask_of(int_view, inst.Arg(1)));
++                    changed |= merge(int_view, &inst, mask_of(int_view, inst.Arg(2)));
++                    break;
++                case IR::Opcode::BitCastU32F32:
++                    changed |= merge(int_view, &inst, mask_of(float_view, inst.Arg(0)));
++                    break;
++                case IR::Opcode::BitCastF32U32:
++                    changed |= merge(float_view, &inst, mask_of(int_view, inst.Arg(0)));
++                    break;
++                case IR::Opcode::SetVectorRegister:
++                case IR::Opcode::SetScalarRegister:
++                    break;
++                default:
++                    for (size_t i = 0; i < inst.NumArgs(); ++i) {
++                        const u32 m = mask_of(int_view, inst.Arg(i));
++                        for (u32 bit_index = 0; bit_index < IR::NumParams; ++bit_index) {
++                            if ((m >> bit_index & 1) && !(packed_mask >> bit_index & 1)) {
++                                packed_reason[bit_index] = std::string{IR::NameOf(inst.GetOpcode())};
++                            }
++                        }
++                        packed_mask |= m;
++                    }
++                    break;
++                }
++            }
++        }
++    }
++    std::string smooth_list;
++    std::string packed_list;
++    for (u32 i = 0; i < IR::NumParams; ++i) {
++        const u32 bit = 1u << i;
++        if (!(info.fs_manual_interp_mask & bit)) {
++            continue;
++        }
++        if (packed_mask & bit) {
++            packed_list += fmt::format(" {}({})", i, packed_reason[i]);
++        } else if (info.fs_interpolation[i].primary == Qualifier::Flat) {
++            info.fs_interpolation[i].primary = Qualifier::Smooth;
++            smooth_list += fmt::format(" {}", i);
++        }
++    }
++    if (std::getenv("SHADPS4_RT_DUMP_DIR")) {
++        LOG_WARNING(Render_Recompiler, "DBG manual interpolation: shader={:#x} smooth=[{} ] flat_packed=[{} ]",
++                    info.pgm_hash, smooth_list, packed_list);
++    }
++}
++
+ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
+                              RuntimeInfo& runtime_info, const Profile& profile) {
+     // Ensure first instruction is expected.
+@@ -185,6 +287,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
+     }
+     Shader::Optimization::SsaRewritePass(program);
+     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
++    ClassifyManualInterpolation(program);
+     Shader::Optimization::ReadLaneEliminationPass(program);
+     if (info.sw_stage == SwStage::TessellationControl) {
+         Shader::Optimization::TessellationPreprocess(program, runtime_info);
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index 1c094509..bd4c53a0 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -12,7 +12,7 @@
+ 
+ namespace Serialization {
+ /* You should increment versions below once corresponding serialization scheme is changed. */
+-static constexpr u32 ShaderBinaryVersion = 17u;
++static constexpr u32 ShaderBinaryVersion = 18u;
+ static constexpr u32 ShaderMetaVersion = 9u;
+ static constexpr u32 PipelineKeyVersion = 5u;
+ } // namespace Serialization

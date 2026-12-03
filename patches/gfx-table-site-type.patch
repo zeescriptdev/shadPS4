@@ -1,0 +1,206 @@
+diff --git a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+index bd333c1c..644c52d3 100644
+--- a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <cstdlib>
+ #include <limits>
+ #include <optional>
+@@ -119,6 +120,7 @@ public:
+                    desc.descriptor_count == existing.descriptor_count &&
+                    desc.descriptor_stride_dw == existing.descriptor_stride_dw &&
+                    desc.descriptor_offset_dw == existing.descriptor_offset_dw &&
++                   desc.descriptor_expected_type == existing.descriptor_expected_type &&
+                    desc.is_array == existing.is_array &&
+                    desc.mip_fallback_mode == existing.mip_fallback_mode &&
+                    desc.constant_mip_index == existing.constant_mip_index &&
+@@ -288,6 +290,48 @@ static std::optional<ImageResource> PrepareBufferImageArray(const ResourceDiscov
+     return image;
+ }
+ 
++static bool IsCubeFaceOpcode(IR::Opcode opcode) {
++    switch (opcode) {
++    case IR::Opcode::CubeFaceIndex:
++    case IR::Opcode::CubeFaceCoordS:
++    case IR::Opcode::CubeFaceCoordT:
++    case IR::Opcode::CubeFaceMajorAxis:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static u32 InferTableSiteViewType(const IR::Inst& inst, bool is_array) {
++    if (inst.GetOpcode() != IR::Opcode::ImageSampleRaw) {
++        return 0;
++    }
++    boost::container::small_vector<const IR::Inst*, 64> stack;
++    boost::container::small_vector<const IR::Inst*, 64> seen;
++    for (size_t i = 2; i < 5; ++i) {
++        if (const auto* body = inst.Arg(i).TryInst()) {
++            stack.push_back(body);
++        }
++    }
++    while (!stack.empty() && seen.size() < 512) {
++        const IR::Inst* current = stack.back();
++        stack.pop_back();
++        if (std::ranges::find(seen, current) != seen.end()) {
++            continue;
++        }
++        seen.push_back(current);
++        if (IsCubeFaceOpcode(current->GetOpcode())) {
++            return u32(AmdGpu::ImageType::Cube);
++        }
++        for (size_t i = 0; i < current->NumArgs(); ++i) {
++            if (const auto* arg = current->Arg(i).TryInst()) {
++                stack.push_back(arg);
++            }
++        }
++    }
++    return is_array ? u32(AmdGpu::ImageType::Color2DArray) : 0u;
++}
++
+ static std::optional<u32> DbgForcedTableIndex() {
+     static const char* const value = std::getenv("SHADPS4_DBG_TABLE_INDEX");
+     if (!value || !*value) {
+@@ -316,6 +360,7 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+         .descriptor_stride_dw = array ? array->descriptor_stride_dw : 0,
+         .descriptor_offset_dw = array ? array->descriptor_offset_dw : 0,
+         .descriptor_table = array ? array->descriptor_table : BufferResource{},
++        .descriptor_expected_type = array ? InferTableSiteViewType(inst, bool(inst_info.is_array)) : 0u,
+         .is_depth = bool(inst_info.is_depth),
+         .is_atomic = is_atomic,
+         .is_array = bool(inst_info.is_array),
+@@ -327,6 +372,19 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+                                 : 0u,
+     };
+ 
++    if (image_res.descriptor_expected_type != 0) {
++        bool has_expected = false;
++        for (u32 i = 0; i < image_res.descriptor_count && !has_expected; ++i) {
++            const auto element = image_res.GetSharp(info, i);
++            has_expected = element &&
++                           u32(element.GetViewType(image_res.is_array)) ==
++                               image_res.descriptor_expected_type;
++        }
++        if (!has_expected) {
++            image_res.descriptor_expected_type = 0;
++        }
++    }
++
+     auto image = image_res.GetSharp(info);
+     ASSERT(image.GetType() != AmdGpu::ImageType::Invalid);
+ 
+diff --git a/src/shader_recompiler/resource.h b/src/shader_recompiler/resource.h
+index 4ea54175..32163fab 100644
+--- a/src/shader_recompiler/resource.h
++++ b/src/shader_recompiler/resource.h
+@@ -131,6 +131,7 @@ struct ImageResource {
+     u32 descriptor_count{};
+     u32 descriptor_stride_dw{};
+     u32 descriptor_offset_dw{};
++    u32 descriptor_expected_type{};
+     BufferResource descriptor_table{};
+     bool is_depth{};
+     bool is_atomic{};
+@@ -143,6 +144,14 @@ struct ImageResource {
+     u32 post_op_dw1_mask{};
+ 
+     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
++        if (descriptor_expected_type != 0) {
++            for (u32 i = 0; i < descriptor_count; ++i) {
++                if (const auto image = GetSharp(info, i);
++                    image && u32(image.GetViewType(is_array)) == descriptor_expected_type) {
++                    return image;
++                }
++            }
++        }
+         for (u32 i = 0; i < descriptor_count; ++i) {
+             if (const auto image = GetSharp(info, i); image) {
+                 return image;
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index bd4c53a0..ba840de9 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -12,7 +12,7 @@
+ 
+ namespace Serialization {
+ /* You should increment versions below once corresponding serialization scheme is changed. */
+-static constexpr u32 ShaderBinaryVersion = 18u;
++static constexpr u32 ShaderBinaryVersion = 19u;
+ static constexpr u32 ShaderMetaVersion = 9u;
+ static constexpr u32 PipelineKeyVersion = 5u;
+ } // namespace Serialization
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index f65cda80..25d6c6f5 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -507,7 +507,7 @@ static void DebugTableStats(const Shader::Info& stage, const Bindings& bindings,
+     if (!enabled) {
+         return;
+     }
+-    static std::map<std::pair<u64, u64>, u32> logged;
++    static std::map<std::tuple<u64, u64, u32>, u32> logged;
+     static std::set<std::pair<u64, u32>> logged_index;
+     u32 cursor = first_image;
+     for (const auto& image_desc : stage.images) {
+@@ -519,7 +519,8 @@ static void DebugTableStats(const Shader::Info& stage, const Bindings& bindings,
+         }
+         dbg_last_table = {&stage, static_cast<u32>(&image_desc - stage.images.data())};
+         const auto table = image_desc.descriptor_table.GetSharp(stage);
+-        u32& seen = logged[{stage.pgm_hash, static_cast<u64>(table.base_address)}];
++        u32& seen = logged[{stage.pgm_hash, static_cast<u64>(table.base_address),
++                            static_cast<u32>(&image_desc - stage.images.data())}];
+         if (seen++ % 512 != 0) {
+             continue;
+         }
+@@ -579,11 +580,11 @@ static void DebugTableStats(const Shader::Info& stage, const Bindings& bindings,
+         }
+         LOG_WARNING(Render_Vulkan,
+                     "DBG table bind detail: shader={:#x} rep={}/int={}/conv={} is_array={} "
+-                    "resources_on_table={} rejected_by_kind:{}",
++                    "expected_type={} resources_on_table={} rejected_by_kind:{}",
+                     stage.pgm_hash, magic_enum::enum_name(representative.GetViewType(image_desc.is_array)),
+                     AmdGpu::IsInteger(representative.GetNumberFmt()),
+                     magic_enum::enum_name(representative.GetNumberConversion()), image_desc.is_array,
+-                    same_table_resources, breakdown_text);
++                    image_desc.descriptor_expected_type, same_table_resources, breakdown_text);
+         LOG_WARNING(Render_Vulkan,
+                     "DBG table bind: shader={:#x} stage={} table={:#x} size={:#x} stride_dw={} "
+                     "offset_dw={} count={} nonzero={} resolved={} incompatible={} null={}{}",
+@@ -1122,24 +1123,25 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+     for (u32 image_idx = 0; image_idx < stage.images.size(); ++image_idx) {
+         const auto& image_desc = stage.images[image_idx];
+         const u32 num_bindings = image_desc.NumBindings(stage);
++        const AmdGpu::Image representative =
++            image_desc.descriptor_count != 0 ? image_desc.GetSharp(stage) : AmdGpu::Image{};
+         for (u32 i = 0; i < num_bindings; ++i) {
+             const auto tsharp =
+                 image_desc.GetSharp(stage, image_desc.descriptor_count != 0 ? i : 0);
+             const auto data_fmt = tsharp.GetDataFmt();
+             const auto num_fmt = tsharp.GetNumberFmt();
+             if (image_desc.descriptor_count != 0 && tsharp) {
+-                const auto representative = image_desc.GetSharp(stage);
+                 if (tsharp.GetViewType(image_desc.is_array) !=
+                         representative.GetViewType(image_desc.is_array) ||
+                     AmdGpu::IsInteger(num_fmt) !=
+                         AmdGpu::IsInteger(representative.GetNumberFmt()) ||
+                     tsharp.GetNumberConversion() != representative.GetNumberConversion()) {
+-                    static const bool dbg_quiet = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
+-                    static u64 dbg_incompatible_count = 0;
+-                    if (!dbg_quiet || dbg_incompatible_count++ % 8192 == 0) {
++                    static std::set<std::pair<u64, u32>> reported;
++                    if (reported.insert({stage.pgm_hash, image_idx}).second) {
+                         LOG_WARNING(Render_Vulkan,
+-                                    "Incompatible image descriptor array element {} in shader {:#x}",
+-                                    i, stage.pgm_hash);
++                                    "Incompatible image descriptor array element {} in shader {:#x} "
++                                    "resource {}, further mismatches are not reported",
++                                    i, stage.pgm_hash, image_idx);
+                     }
+                     image_bindings[num_images++].image_id = {};
+                     continue;

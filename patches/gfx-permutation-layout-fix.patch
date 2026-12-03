@@ -1,0 +1,24 @@
+diff --git a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+index d3d6ee3c..cccb120b 100644
+--- a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+@@ -364,19 +364,6 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+                                 : 0u,
+     };
+ 
+-    if (image_res.descriptor_expected_type != 0) {
+-        bool has_expected = false;
+-        for (u32 i = 0; i < image_res.descriptor_count && !has_expected; ++i) {
+-            const auto element = image_res.GetSharp(info, i);
+-            has_expected = element &&
+-                           u32(element.GetViewType(image_res.is_array)) ==
+-                               image_res.descriptor_expected_type;
+-        }
+-        if (!has_expected) {
+-            image_res.descriptor_expected_type = 0;
+-        }
+-    }
+-
+     auto image = image_res.GetSharp(info);
+     ASSERT(image.GetType() != AmdGpu::ImageType::Invalid);
+ 

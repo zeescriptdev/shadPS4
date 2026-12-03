@@ -1,0 +1,4150 @@
+diff --git a/src/common/sx_lock.cpp b/src/common/sx_lock.cpp
+index 27cdd702..c47505d2 100644
+--- a/src/common/sx_lock.cpp
++++ b/src/common/sx_lock.cpp
+@@ -113,7 +113,7 @@ void SxLock::xlock_hard(u64 tid) {
+          * lock and the exclusive waiters flag is set, we have
+          * to sleep.
+          */
+-        raw_atomic.wait(x);
++        std::this_thread::sleep_for(std::chrono::microseconds(100));
+     }
+ }
+ 
+@@ -198,7 +198,7 @@ void SxLock::slock_hard() {
+          * Since we have been unable to acquire the shared lock,
+          * we have to sleep.
+          */
+-        raw_atomic.wait(x);
++        std::this_thread::sleep_for(std::chrono::microseconds(100));
+     }
+ }
+ 
+diff --git a/src/core/libraries/audio3d/audio3d.cpp b/src/core/libraries/audio3d/audio3d.cpp
+index 601e93f8..6393a0d0 100644
+--- a/src/core/libraries/audio3d/audio3d.cpp
++++ b/src/core/libraries/audio3d/audio3d.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "common/assert.h"
+ #include "common/logging/log.h"
++#include "common/thread.h"
+ #include "core/libraries/audio/audioout.h"
+ #include "core/libraries/audio/audioout_error.h"
+ #include "core/libraries/audio3d/audio3d.h"
+@@ -81,6 +82,71 @@ static s32 DrainAssociatedPorts(Port& port) {
+     }
+ }
+ 
++static bool HasOutputWork(Port& port) {
++    return !port.mixed_queue.empty() ||
++           std::any_of(port.audioout_ports.begin(), port.audioout_ports.end(),
++                       [](const AssociatedAudioOutPort& p) { return !p.pending.empty(); });
++}
++
++static void OutputWorkerLoop(Port& port) {
++    Common::SetCurrentThreadName("shadPS4:Audio3dOutput");
++    while (true) {
++        {
++            std::unique_lock lock{port.mutex};
++            port.work_cv.wait(lock, [&] { return port.worker_stop || HasOutputWork(port); });
++            if (port.worker_stop) {
++                return;
++            }
++            port.output_busy = true;
++        }
++
++        if (const s32 ret = DrainAssociatedPorts(port); ret < 0) {
++            LOG_ERROR(Lib_Audio3d, "failed to output associated port buffer: {:#x}", ret);
++        }
++
++        AudioData frame{};
++        bool have_frame = false;
++        s32 handle = -1;
++        {
++            std::scoped_lock lock{port.mutex};
++            handle = port.audio_out_handle;
++            if (!port.mixed_queue.empty()) {
++                frame = port.mixed_queue.front();
++                port.mixed_queue.pop_front();
++                have_frame = true;
++            }
++        }
++        if (have_frame) {
++            port.space_cv.notify_all();
++            const s32 ret = AudioOut::sceAudioOutOutput(handle, frame.sample_buffer);
++            std::free(frame.sample_buffer);
++            if (ret < 0) {
++                LOG_ERROR(Lib_Audio3d, "failed to output mixed frame: {:#x}", ret);
++            }
++        }
++
++        {
++            std::scoped_lock lock{port.mutex};
++            port.output_busy = false;
++        }
++        port.space_cv.notify_all();
++    }
++}
++
++static void StopOutputWorker(Port& port) {
++    std::jthread worker;
++    {
++        std::scoped_lock lock{port.mutex};
++        port.worker_stop = true;
++        worker = std::move(port.worker);
++    }
++    port.work_cv.notify_all();
++    port.space_cv.notify_all();
++    if (worker.joinable()) {
++        worker.join();
++    }
++}
++
+ s32 PS4_SYSV_ABI sceAudio3dAudioOutClose(const s32 handle) {
+     LOG_INFO(Lib_Audio3d, "called, handle = {}", handle);
+ 
+@@ -169,6 +235,7 @@ s32 PS4_SYSV_ABI sceAudio3dAudioOutOutput(const s32 handle, void* ptr) {
+ 
+                 const u8* src = static_cast<const u8*>(ptr);
+                 aout.pending.emplace_back(src, src + aout.buffer_bytes);
++                port.work_cv.notify_all();
+ 
+                 // Mirror sceAudioOutOutput's return of samples sent.
+                 return static_cast<s32>(aout.samples_per_buffer);
+@@ -741,6 +808,8 @@ s32 PS4_SYSV_ABI sceAudio3dPortAdvance(const OrbisAudio3dPortId port_id) {
+         return ORBIS_AUDIO3D_ERROR_NOT_SUPPORTED;
+     }
+ 
++    std::scoped_lock lock{port.mutex};
++
+     if (port.mixed_queue.size() >= port.parameters.queue_depth) {
+         LOG_WARNING(Lib_Audio3d, "mixed queue full (depth={}), dropping advance",
+                     port.parameters.queue_depth);
+@@ -758,6 +827,7 @@ s32 PS4_SYSV_ABI sceAudio3dPortClose(const OrbisAudio3dPortId port_id) {
+     }
+ 
+     auto& port = state->ports[port_id];
++    StopOutputWorker(port);
+     {
+         std::scoped_lock lock{port.mutex};
+ 
+@@ -823,10 +893,13 @@ s32 PS4_SYSV_ABI sceAudio3dPortFlush(const OrbisAudio3dPortId port_id) {
+     }
+ 
+     auto& port = state->ports[port_id];
+-    std::scoped_lock lock{port.mutex};
++    std::unique_lock lock{port.mutex};
+ 
+     if (!port.audioout_ports.empty()) {
+-        if (const s32 ret = DrainAssociatedPorts(port); ret < 0) {
++        if (port.worker.joinable()) {
++            port.work_cv.notify_all();
++            port.space_cv.wait(lock, [&] { return !HasOutputWork(port) && !port.output_busy; });
++        } else if (const s32 ret = DrainAssociatedPorts(port); ret < 0) {
+             return ret;
+         }
+         for (const auto& aout : port.audioout_ports) {
+@@ -850,6 +923,12 @@ s32 PS4_SYSV_ABI sceAudio3dPortFlush(const OrbisAudio3dPortId port_id) {
+         }
+     }
+ 
++    if (port.worker.joinable()) {
++        port.work_cv.notify_all();
++        port.space_cv.wait(lock, [&] { return !HasOutputWork(port) && !port.output_busy; });
++        return ORBIS_OK;
++    }
++
+     if (port.mixed_queue.empty()) {
+         return ORBIS_OK;
+     }
+@@ -1131,10 +1210,6 @@ s32 PS4_SYSV_ABI sceAudio3dPortPush(const OrbisAudio3dPortId port_id,
+ 
+     const u32 depth = port.parameters.queue_depth;
+ 
+-    if (const s32 ret = DrainAssociatedPorts(port); ret < 0) {
+-        return ret;
+-    }
+-
+     if (port.audio_out_handle < 0) {
+         AudioOut::OrbisAudioOutParamExtendedInformation ext_info{};
+         ext_info.data_format.Assign(AUDIO3D_OUTPUT_FORMAT);
+@@ -1147,65 +1222,24 @@ s32 PS4_SYSV_ABI sceAudio3dPortPush(const OrbisAudio3dPortId port_id,
+             return port.audio_out_handle;
+     }
+ 
+-    auto submit_one_frame = [&](bool& submitted) -> s32 {
+-        AudioData frame;
+-        {
+-            std::scoped_lock lock{port.mutex};
+-
+-            if (port.mixed_queue.empty()) {
+-                submitted = false;
+-                return ORBIS_OK;
+-            }
+-
+-            frame = port.mixed_queue.front();
+-            port.mixed_queue.pop_front();
+-        }
+-
+-        const s32 ret = AudioOut::sceAudioOutOutput(port.audio_out_handle, frame.sample_buffer);
+-
+-        std::free(frame.sample_buffer);
+-
+-        if (ret < 0)
+-            return ret;
++    std::unique_lock lock{port.mutex};
+ 
+-        submitted = true;
+-        return ORBIS_OK;
+-    };
+-
+-    {
+-        std::scoped_lock lock{port.mutex};
+-        if (port.mixed_queue.size() < depth) {
+-            return ORBIS_OK;
+-        }
++    if (!port.worker.joinable()) {
++        port.worker_stop = false;
++        port.worker = std::jthread([&port] { OutputWorkerLoop(port); });
+     }
+ 
+-    bool submitted = false;
+-    s32 ret = submit_one_frame(submitted);
+-    if (ret < 0)
+-        return ret;
++    port.work_cv.notify_all();
+ 
+-    if (!submitted)
++    if (port.mixed_queue.size() < depth) {
+         return ORBIS_OK;
++    }
+ 
+     if (blocking == OrbisAudio3dBlocking::ORBIS_AUDIO3D_BLOCKING_ASYNC) {
+         return ORBIS_OK;
+     }
+ 
+-    while (true) {
+-        {
+-            std::scoped_lock lock{port.mutex};
+-            if (port.mixed_queue.size() < depth)
+-                break;
+-        }
+-
+-        bool drained = false;
+-        ret = submit_one_frame(drained);
+-        if (ret < 0)
+-            return ret;
+-
+-        if (!drained)
+-            break;
+-    }
++    port.space_cv.wait(lock, [&] { return port.worker_stop || port.mixed_queue.size() < depth; });
+ 
+     return ORBIS_OK;
+ }
+diff --git a/src/core/libraries/audio3d/audio3d.h b/src/core/libraries/audio3d/audio3d.h
+index d7352ff8..fe695335 100644
+--- a/src/core/libraries/audio3d/audio3d.h
++++ b/src/core/libraries/audio3d/audio3d.h
+@@ -4,10 +4,12 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <condition_variable>
+ #include <mutex>
+ #include <optional>
+ #include <vector>
+ #include <queue>
++#include <thread>
+ 
+ #include "common/types.h"
+ #include "core/libraries/audio/audioout.h"
+@@ -128,6 +130,11 @@ struct Port {
+     std::deque<AudioData> bed_queue;
+     // Mixed stereo frames ready to be consumed by sceAudio3dPortPush.
+     std::deque<AudioData> mixed_queue;
++    std::condition_variable_any work_cv;
++    std::condition_variable_any space_cv;
++    bool worker_stop{false};
++    bool output_busy{false};
++    std::jthread worker;
+ };
+ 
+ struct Audio3dState {
+diff --git a/src/core/libraries/pad/pad.cpp b/src/core/libraries/pad/pad.cpp
+index 2577ea73..f5ce760e 100644
+--- a/src/core/libraries/pad/pad.cpp
++++ b/src/core/libraries/pad/pad.cpp
+@@ -1,6 +1,10 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <chrono>
++#include <cstdlib>
++#include <string>
++#include <vector>
+ #include "common/elf_info.h"
+ #include "common/logging/log.h"
+ #include "common/singleton.h"
+@@ -365,8 +369,73 @@ int PS4_SYSV_ABI scePadOutputReport() {
+     return ORBIS_OK;
+ }
+ 
++namespace {
++struct DbgAutopress {
++    std::vector<u32> buttons;
++    u64 period_ms{1500};
++    std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
++    bool enabled{};
++};
++
++const DbgAutopress& GetDbgAutopress() {
++    static const DbgAutopress instance = [] {
++        DbgAutopress result;
++        const char* env = std::getenv("SHADPS4_DBG_AUTOPRESS");
++        if (!env || !*env) {
++            return result;
++        }
++        std::string text{env};
++        if (const auto colon = text.find(':'); colon != std::string::npos) {
++            result.period_ms = std::strtoull(text.c_str() + colon + 1, nullptr, 10);
++            text.resize(colon);
++        }
++        static const std::pair<const char*, u32> names[] = {
++            {"cross", 0x4000},   {"circle", 0x2000}, {"triangle", 0x1000}, {"square", 0x8000},
++            {"options", 0x8},    {"up", 0x10},       {"down", 0x40},       {"left", 0x80},
++            {"right", 0x20},     {"l1", 0x400},      {"r1", 0x800},        {"l2", 0x100},
++            {"r2", 0x200},
++        };
++        size_t pos = 0;
++        while (pos <= text.size()) {
++            const auto comma = text.find(',', pos);
++            const std::string name = text.substr(pos, comma == std::string::npos ? comma : comma - pos);
++            for (const auto& [key, mask] : names) {
++                if (name == key) {
++                    result.buttons.push_back(mask);
++                }
++            }
++            if (comma == std::string::npos) {
++                break;
++            }
++            pos = comma + 1;
++        }
++        result.enabled = !result.buttons.empty();
++        return result;
++    }();
++    return instance;
++}
++
++u32 DbgAutopressMask() {
++    const auto& autopress = GetDbgAutopress();
++    if (!autopress.enabled) {
++        return 0;
++    }
++    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
++                             std::chrono::steady_clock::now() - autopress.start)
++                             .count();
++    if (elapsed < 20000 || autopress.period_ms == 0) {
++        return 0;
++    }
++    const u64 since = static_cast<u64>(elapsed - 20000);
++    if (since % autopress.period_ms >= 100) {
++        return 0;
++    }
++    return autopress.buttons[(since / autopress.period_ms) % autopress.buttons.size()];
++}
++} // namespace
++
+ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
+-    if (num > 0 && !states[0].connected) {
++    if (num > 0 && !states[0].connected && !GetDbgAutopress().enabled) {
+         pData[0] = {};
+         pData[0].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+         pData[0].connected = false;
+@@ -381,14 +450,14 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
+             pData[i].leftStick = {128, 128};
+             pData[i].rightStick = {128, 128};
+             pData[i].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+-            pData[i].connected = states[i].connected;
++            pData[i].connected = states[i].connected || GetDbgAutopress().enabled;
+             pData[i].timestamp = states[i].time;
+             pData[i].connectedCount = states[i].connected_count;
+             pData[i].deviceUniqueDataLen = 0;
+             continue;
+         }
+ 
+-        pData[i].buttons = states[i].buttonsState;
++        pData[i].buttons = states[i].buttonsState | static_cast<OrbisPadButtonDataOffset>(DbgAutopressMask());
+         pData[i].leftStick.x = states[i].axes[static_cast<int>(Input::Axis::LeftX)];
+         pData[i].leftStick.y = states[i].axes[static_cast<int>(Input::Axis::LeftY)];
+         pData[i].rightStick.x = states[i].axes[static_cast<int>(Input::Axis::RightX)];
+diff --git a/src/shader_recompiler/backend/bindings.h b/src/shader_recompiler/backend/bindings.h
+index b9c9e203..d9fc1867 100644
+--- a/src/shader_recompiler/backend/bindings.h
++++ b/src/shader_recompiler/backend/bindings.h
+@@ -10,6 +10,7 @@ namespace Shader::Backend {
+ struct Bindings {
+     u32 unified{};
+     u32 buffer{};
++    u32 table{};
+ 
+     auto operator<=>(const Bindings&) const = default;
+ };
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+index 65c028d3..8d582e2c 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+@@ -73,6 +73,14 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+ Id EmitReadConstArray(EmitContext& ctx, u32 base, Id offset, u32 count) {
+     const Id valid = ctx.OpULessThan(ctx.U1[1], offset, ctx.ConstU32(count));
+     const Id safe_offset = ctx.OpSelect(ctx.U32[1], valid, offset, ctx.u32_zero_value);
++    for (const auto& table : ctx.table_buffers) {
++        if (table.flat_base == base) {
++            const Id ptr{
++                ctx.OpAccessChain(table.pointer_type, table.id, ctx.u32_zero_value, safe_offset)};
++            const Id loaded = ctx.OpLoad(ctx.U32[1], ptr);
++            return ctx.OpSelect(ctx.U32[1], valid, loaded, ctx.u32_zero_value);
++        }
++    }
+     const Id value =
+         ctx.EmitFlatbufferLoad(ctx.OpIAdd(ctx.U32[1], ctx.ConstU32(base), safe_offset));
+     return ctx.OpSelect(ctx.U32[1], valid, value, ctx.u32_zero_value);
+diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index cc4b348a..8cd060b2 100644
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -1015,9 +1015,36 @@ void EmitContext::DefineImagesAndSamplers() {
+ 
+         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, pointee_type)};
+         const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
+-        Decorate(id, spv::Decoration::Binding, binding.unified);
+-        binding.unified += num_bindings;
+-        Decorate(id, spv::Decoration::DescriptorSet, 0U);
++        if (image_desc.descriptor_count != 0) {
++            Decorate(id, spv::Decoration::Binding, 0U);
++            Decorate(id, spv::Decoration::DescriptorSet, 1U + binding.table);
++            const Id record_array_type{TypeRuntimeArray(U32[1])};
++            const Id record_struct_type{TypeStruct(record_array_type)};
++            if (std::ranges::find(buf_type_ids, record_array_type.value, &Id::value) ==
++                buf_type_ids.end()) {
++                Decorate(record_array_type, spv::Decoration::ArrayStride, 4U);
++                Decorate(record_struct_type, spv::Decoration::Block);
++                MemberName(record_struct_type, 0, "data");
++                MemberDecorate(record_struct_type, 0, spv::Decoration::Offset, 0U);
++                buf_type_ids.push_back(record_array_type);
++            }
++            const Id record_struct_pointer{
++                TypePointer(spv::StorageClass::StorageBuffer, record_struct_type)};
++            const Id record_pointer{TypePointer(spv::StorageClass::StorageBuffer, U32[1])};
++            const Id table_id{
++                AddGlobalVariable(record_struct_pointer, spv::StorageClass::StorageBuffer)};
++            Decorate(table_id, spv::Decoration::Binding, 1U);
++            Decorate(table_id, spv::Decoration::DescriptorSet, 1U + binding.table);
++            Decorate(table_id, spv::Decoration::NonWritable);
++            Name(table_id, fmt::format("{}_table_records_{}", hw_stage, table_buffers.size()));
++            interfaces.push_back(table_id);
++            table_buffers.push_back({image_desc.sharp_fetch.offsets[0], table_id, record_pointer});
++            ++binding.table;
++        } else {
++            Decorate(id, spv::Decoration::Binding, binding.unified);
++            binding.unified += num_bindings;
++            Decorate(id, spv::Decoration::DescriptorSet, 0U);
++        }
+         Name(id, fmt::format("{}_{}{}", hw_stage, "img", images.size()));
+         images.push_back({
+             .data_types = &data_types,
+diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+index f93bd7e2..b07a80f0 100644
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -396,6 +396,13 @@ public:
+     boost::container::small_vector<Id, 4> samplers;
+     std::unordered_map<u32, Id> first_to_last_label_map;
+ 
++    struct TableBufferDefinition {
++        u32 flat_base;
++        Id id;
++        Id pointer_type;
++    };
++    boost::container::small_vector<TableBufferDefinition, 4> table_buffers;
++
+     size_t flatbuf_index{};
+     size_t bda_pagetable_index{};
+     size_t fault_buffer_index{};
+diff --git a/src/shader_recompiler/frontend/control_flow_graph.cpp b/src/shader_recompiler/frontend/control_flow_graph.cpp
+index a929d89b..1f4c00a7 100644
+--- a/src/shader_recompiler/frontend/control_flow_graph.cpp
++++ b/src/shader_recompiler/frontend/control_flow_graph.cpp
+@@ -2,6 +2,8 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <optional>
++#include <unordered_map>
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "shader_recompiler/frontend/control_flow_graph.h"
+@@ -71,6 +73,46 @@ static bool IgnoresExecMask(const GcnInst& inst) {
+     return false;
+ }
+ 
++static bool IsExecOrVcc(OperandField field) {
++    switch (field) {
++    case OperandField::VccLo:
++    case OperandField::VccHi:
++    case OperandField::VccZ:
++    case OperandField::ExecLo:
++    case OperandField::ExecHi:
++    case OperandField::ExecZ:
++        return true;
++    default:
++        return false;
++    }
++}
++
++// Scalar ALU instructions run for the whole wave whatever EXEC is, but invocations that are not
++// in a divergence scope skip all of its instructions. Find the first scalar ALU instruction in
++// the scope that can run outside of it: it must not access EXEC or VCC, and the scope must not
++// have written any scalar register before it.
++static std::optional<s32> FindScalarSplit(std::span<const GcnInst> inst_list, s32 begin, s32 end) {
++    for (s32 i = begin; i < end; ++i) {
++        const auto& inst = inst_list[i];
++        if (inst.category == InstCategory::ScalarALU) {
++            const auto is_exec_or_vcc = [](const InstOperand& op) { return IsExecOrVcc(op.field); };
++            if (std::ranges::any_of(inst.src, is_exec_or_vcc) ||
++                std::ranges::any_of(inst.dst, is_exec_or_vcc)) {
++                return std::nullopt;
++            }
++            return i;
++        }
++        // VOPC keeps its implicit VCC destination in dst[1], so check every operand.
++        const bool writes_scalar = std::ranges::any_of(inst.dst, [](const InstOperand& op) {
++            return op.field != OperandField::VectorGPR && op.field != OperandField::Undefined;
++        });
++        if (writes_scalar) {
++            return std::nullopt;
++        }
++    }
++    return std::nullopt;
++}
++
+ static std::optional<u32> ResolveSetPcTarget(std::span<const GcnInst> list, u32 setpc_index,
+                                              std::span<const u32> pc_map) {
+     if (setpc_index < 3) {
+@@ -186,9 +228,15 @@ void CFG::SplitDivergenceScopes() {
+                (inst.opcode == Opcode::S_ANDN2_B64 && inst.dst[0].field == OperandField::ExecLo);
+     };
+ 
++    // Epilogue blocks that continue a scope split at a scalar instruction, with the index the
++    // scope continues after.
++    std::unordered_map<const Block*, s32> continued_scopes;
+     for (auto blk = blocks.begin(); blk != blocks.end(); blk++) {
+         auto next_blk = std::next(blk);
+         s32 curr_begin = -1;
++        if (const auto it = continued_scopes.find(&*blk); it != continued_scopes.end()) {
++            curr_begin = it->second;
++        }
+         for (size_t index = blk->begin_index; index <= blk->end_index; index++) {
+             const auto& inst = inst_list[index];
+             const bool is_close = is_close_scope(inst);
+@@ -214,6 +262,16 @@ void CFG::SplitDivergenceScopes() {
+                         --curr_end;
+                     }
+ 
++                    // End the scope before a scalar instruction that has to run for the whole
++                    // wave and continue it after that instruction, EXEC is the same there.
++                    const auto split = FindScalarSplit(inst_list, curr_begin, curr_end);
++                    if (split) {
++                        curr_end = *split - 1;
++                        while (IgnoresExecMask(inst_list[curr_end])) {
++                            --curr_end;
++                        }
++                    }
++
+                     // Create a new block for the divergence scope.
+                     Block* block = block_pool.Create();
+                     block->begin = index_to_pc[curr_begin];
+@@ -238,6 +296,9 @@ void CFG::SplitDivergenceScopes() {
+                         epi_block->branch_false = blk->branch_false;
+                         epi_block->num_predecessors = 2;
+                         blocks.insert_before(next_blk, *epi_block);
++                        if (split) {
++                            continued_scopes.emplace(epi_block, curr_end);
++                        }
+ 
+                         // Have divergence block always jump to epilogue block.
+                         block->cond = IR::Condition::True;
+diff --git a/src/shader_recompiler/frontend/translate/export.cpp b/src/shader_recompiler/frontend/translate/export.cpp
+index 76993070..91ef158f 100644
+--- a/src/shader_recompiler/frontend/translate/export.cpp
++++ b/src/shader_recompiler/frontend/translate/export.cpp
+@@ -1,6 +1,9 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
+ #include "shader_recompiler/frontend/translate/translate.h"
+ #include "shader_recompiler/ir/position.h"
+ #include "shader_recompiler/ir/reinterpret.h"
+@@ -120,6 +123,12 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
+     const auto& exp = inst.control.exp;
+     const IR::Attribute mrt{exp.target};
+     info.mrt_mask |= 1u << static_cast<u8>(mrt);
++    static const char* const dbg_index_mode = std::getenv("SHADPS4_DBG_INDEX_COLOR");
++    if (dbg_index_mode && info.hw_stage == HwStage::Fragment &&
++        mrt == IR::Attribute::RenderTarget0 &&
++        (std::strcmp(dbg_index_mode, "offset") == 0 || std::strcmp(dbg_index_mode, "value") == 0)) {
++        return;
++    }
+ 
+     // Dual source blending uses MRT1 for exporting src1
+     u32 color_buffer_idx = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
+@@ -175,6 +184,17 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
+         }
+     }
+ 
++    static const char* const dbg_shader_id = std::getenv("SHADPS4_DBG_SHADER_ID");
++    const bool dbg_replace =
++        dbg_shader_id && info.hw_stage == HwStage::Fragment &&
++        ((dbg_shader_id[0] == '1' && mrt == IR::Attribute::RenderTarget1) ||
++         (dbg_shader_id[0] == '2' && mrt == IR::Attribute::RenderTarget0));
++    const auto dbg_color = DbgShaderIdColor(info.pgm_hash);
++    const auto dbg_linear = [](u8 byte) {
++        const float c = byte / 255.0f;
++        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
++    };
++
+     // Swizzle components and export
+     const auto swizzle = AmdGpu::CompMapping{.raw = color_buffer.swizzle};
+     for (u32 i = 0; i < 4; ++i) {
+@@ -184,6 +204,9 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
+         }
+         auto converted = ApplyWriteNumberConversion(
+             ir, swizzled_comp, AmdGpu::NumberConversion(color_buffer.num_conversion));
++        if (dbg_replace && i < 3) {
++            converted = ir.Imm32(dbg_linear(dbg_color[i]));
++        }
+         if (color_buffer.needs_unorm_fixup) {
+             // FIXME: Fix-up for GPUs where float-to-unorm rounding is off from expected.
+             converted = ir.FPSub(converted, ir.Imm32(1.f / 127500.f));
+diff --git a/src/shader_recompiler/frontend/translate/translate.cpp b/src/shader_recompiler/frontend/translate/translate.cpp
+index 2004bba5..a526a19e 100644
+--- a/src/shader_recompiler/frontend/translate/translate.cpp
++++ b/src/shader_recompiler/frontend/translate/translate.cpp
+@@ -173,6 +173,10 @@ void Translator::EmitPrologue(IR::Block* first_block) {
+                 if (profile.supports_amd_shader_explicit_vertex_parameter ||
+                     profile.supports_fragment_shader_barycentric) {
+                     ir.SetVectorReg(IR::VectorReg(vreg), ir.GetAttribute(attrib, comp));
++                } else {
++                    const bool is_inv_w =
++                        attrib == IR::Attribute::BaryCoordPullModel && comp == 2;
++                    ir.SetVectorReg(IR::VectorReg(vreg), ir.Imm32(is_inv_w ? 1.0f : 0.0f));
+                 }
+             });
+         const auto addr_flags = runtime_info.hw.fs.addr_flags;
+diff --git a/src/shader_recompiler/frontend/translate/vector_interpolation.cpp b/src/shader_recompiler/frontend/translate/vector_interpolation.cpp
+index e7f02d1a..6fdaa67f 100644
+--- a/src/shader_recompiler/frontend/translate/vector_interpolation.cpp
++++ b/src/shader_recompiler/frontend/translate/vector_interpolation.cpp
+@@ -117,7 +117,14 @@ void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
+         SetDst(inst.dst[0], result);
+     } else {
+         interp.primary = Qualifier::Flat;
+-        SetDst(inst.dst[0], ir.GetAttribute(attrib, inst.control.vintrp.chan));
++        IR::F32 result = ir.GetAttribute(attrib, inst.control.vintrp.chan);
++        if (src_select != 2) {
++            info.fs_manual_interp_mask |= 1u << attr_index;
++            if (!attr.IsPassthrough()) {
++                result = ir.Imm32(0.0f);
++            }
++        }
++        SetDst(inst.dst[0], result);
+     }
+ }
+ 
+diff --git a/src/shader_recompiler/info.h b/src/shader_recompiler/info.h
+index 762f3530..147a800b 100644
+--- a/src/shader_recompiler/info.h
++++ b/src/shader_recompiler/info.h
+@@ -65,6 +65,15 @@ struct InfoPersistent {
+         : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
+ };
+ 
++inline std::array<u8, 3> DbgShaderIdColor(u64 hash) {
++    u64 x = hash + 0x9E3779B97F4A7C15ull;
++    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
++    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
++    x ^= x >> 31;
++    return {static_cast<u8>(48 + (x & 0xff) % 160), static_cast<u8>(48 + ((x >> 8) & 0xff) % 160),
++            static_cast<u8>(48 + ((x >> 16) & 0xff) % 160)};
++}
++
+ struct Info : InfoPersistent {
+     struct AttributeFlags {
+         bool Get(IR::Attribute attrib, u32 comp = 0) const {
+@@ -102,8 +111,29 @@ struct Info : InfoPersistent {
+     };
+ 
+     std::function<bool(VAddr, void*, u64)> read_descriptor_memory;
++    struct TableState {
++        u32 flat_offset{};
++        u64 generation{~0ull};
++        u32 extent{};
++    };
++
++    struct PackedTableRef {
++        const u32* data{};
++        u64 generation{};
++        u32 extent{};
++    };
++    std::function<PackedTableRef(VAddr, u64, u32, u32, u32)> acquire_packed_table;
++    std::vector<TableState> table_states;
+     std::span<const u32> user_data;
+     std::vector<u32> flattened_ud_buf;
++    std::vector<u8> descriptor_scratch;
++    struct DbgIndexBuffer {
++        bool is_binding{};
++        u32 binding{};
++        BufferResource resource{};
++    };
++    std::vector<DbgIndexBuffer> dbg_index_buffers;
++    u32 dbg_table_site_counter{};
+     PersistentSrtInfo srt_info;
+ 
+     AttributeFlags loads{};
+@@ -161,6 +191,7 @@ struct Info : InfoPersistent {
+     bool has_movrel{};
+ 
+     std::array<Interpolation, IR::NumParams> fs_interpolation{};
++    u32 fs_manual_interp_mask{};
+ 
+     Info() = default;
+     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
+@@ -188,7 +219,11 @@ struct Info : InfoPersistent {
+         bnd.buffer += buffers.size();
+         bnd.unified += buffers.size() + samplers.size();
+         for (const auto& image : images) {
+-            bnd.unified += image.NumBindings(*this);
++            if (image.descriptor_count != 0) {
++                bnd.table += 1;
++            } else {
++                bnd.unified += image.NumBindings(*this);
++            }
+         }
+     }
+ 
+@@ -206,18 +241,108 @@ struct Info : InfoPersistent {
+         }
+     }
+ 
++    u32 DeviceFlatDwords() const {
++        const u32 full = static_cast<u32>(flattened_ud_buf.size());
++        std::vector<std::pair<u32, u32>> regions;
++        for (const auto& image : images) {
++            if (image.descriptor_count != 0) {
++                regions.emplace_back(image.sharp_fetch.offsets[0], image.descriptor_count * 8);
++            }
++        }
++        if (regions.empty()) {
++            return full;
++        }
++        std::sort(regions.begin(), regions.end());
++        const u32 tail = regions.front().first;
++        u32 cursor = tail;
++        for (const auto& [offset, size] : regions) {
++            if (offset > cursor) {
++                return full;
++            }
++            cursor = std::max(cursor, offset + size);
++        }
++        return cursor == full ? tail : full;
++    }
++
++    TableState& FindTableState(u32 flat_offset) {
++        for (auto& state : table_states) {
++            if (state.flat_offset == flat_offset) {
++                return state;
++            }
++        }
++        return table_states.emplace_back(TableState{.flat_offset = flat_offset});
++    }
++
++    u64 TableGeneration(const ImageResource& image) const {
++        for (const auto& state : table_states) {
++            if (state.flat_offset == image.sharp_fetch.offsets[0]) {
++                return state.generation;
++            }
++        }
++        return ~0ull;
++    }
++
++    u32 TableExtent(const ImageResource& image) const {
++        const u32 full = image.descriptor_count - 1;
++        static const bool disabled = std::getenv("SHADPS4_DBG_NO_TABLE_CACHE") != nullptr ||
++                                     std::getenv("SHADPS4_DBG_NO_CHECKED_INDEX") != nullptr;
++        if (disabled) {
++            return full;
++        }
++        for (const auto& state : table_states) {
++            if (state.flat_offset == image.sharp_fetch.offsets[0]) {
++                return std::max(1u, std::min(full, state.extent));
++            }
++        }
++        return full;
++    }
++
+     void RefreshImageDescriptorTable(const ImageResource& image) {
+         if (!read_descriptor_memory) {
+             return;
+         }
+         auto* destination = flattened_ud_buf.data() + image.sharp_fetch.offsets[0];
+-        std::fill_n(destination, image.descriptor_count * 8, 0u);
+         const auto table = image.descriptor_table.GetSharp(*this);
+-        const u64 size = std::min<u64>(table.GetSize(), (image.descriptor_count - 1) * 32ull);
+-        if (table && table.base_address != 0 && size != 0) {
++        const u64 record_size = u64{image.descriptor_stride_dw} * 4;
++        const u64 count = image.descriptor_count - 1;
++        const u64 size = std::min<u64>(table.GetSize(), count * record_size);
++        static const bool cache_disabled = std::getenv("SHADPS4_DBG_NO_TABLE_CACHE") != nullptr;
++        if (!cache_disabled && acquire_packed_table && table && table.base_address != 0 &&
++            size != 0 && record_size != 0) {
++            const auto ref = acquire_packed_table(table.base_address, size,
++                                                  image.descriptor_stride_dw,
++                                                  image.descriptor_offset_dw,
++                                                  static_cast<u32>(count));
++            if (ref.data) {
++                auto& state = FindTableState(image.sharp_fetch.offsets[0]);
++                if (state.generation != ref.generation) {
++                    std::copy_n(ref.data, count * 8, destination);
++                    std::fill_n(destination + count * 8, 8, 0u);
++                    state.generation = ref.generation;
++                }
++                state.extent = ref.extent;
++                return;
++            }
++        }
++        std::fill_n(destination, image.descriptor_count * 8, 0u);
++        if (!table || table.base_address == 0 || size == 0 || record_size == 0) {
++            return;
++        }
++        constexpr u64 SlotBytes = 8 * sizeof(u32);
++        const u64 offset_bytes = u64{image.descriptor_offset_dw} * 4;
++        if (record_size == SlotBytes && offset_bytes == 0) {
+             if (!read_descriptor_memory(table.base_address, destination, size)) {
+                 std::fill_n(destination, image.descriptor_count * 8, 0u);
+             }
++            return;
++        }
++        descriptor_scratch.resize(size);
++        if (!read_descriptor_memory(table.base_address, descriptor_scratch.data(), size)) {
++            return;
++        }
++        for (u64 i = 0; i < count && (i + 1) * record_size <= size; ++i) {
++            std::memcpy(destination + i * 8,
++                        descriptor_scratch.data() + i * record_size + offset_bytes, SlotBytes);
+         }
+     }
+ 
+diff --git a/src/shader_recompiler/ir/passes/resource_discover_pass.cpp b/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
+index 050759fc..23fe2836 100644
+--- a/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
++#include <set>
+ #include "common/assert.h"
+ #include "shader_recompiler/ir/passes/ir_passes.h"
+ #include "shader_recompiler/ir/passes/resource_pass.h"
+@@ -444,7 +446,8 @@ static DescriptorOffset DescribeDescriptorOffset(IR::Value value) {
+     return {value};
+ }
+ 
+-static void DiscoverBufferImageArrays(ResourceDiscoveryList& resources, const Profile& profile) {
++static void DiscoverBufferImageArrays(ResourceDiscoveryList& resources, const Profile& profile,
++                                      u64 pgm_hash) {
+     if (!profile.supports_sampled_image_array_non_uniform_indexing) {
+         return;
+     }
+@@ -468,7 +471,9 @@ static void DiscoverBufferImageArrays(ResourceDiscoveryList& resources, const Pr
+             continue;
+         }
+         const auto offset = DescribeDescriptorOffset(first->Arg(1));
+-        bool contiguous = offset.scale == 8 && offset.offset == 0;
++        const u64 stride_dw = offset.scale;
++        const u64 offset_dw = offset.offset;
++        bool contiguous = stride_dw >= 8 && stride_dw <= 256 && offset_dw + 8 <= stride_dw;
+         for (u32 dw = 1; dw < 8 && contiguous; ++dw) {
+             auto* read = sharp.dwords[dw].TryInst();
+             if (!read || read->GetOpcode() != IR::Opcode::ReadConstBuffer ||
+@@ -477,7 +482,8 @@ static void DiscoverBufferImageArrays(ResourceDiscoveryList& resources, const Pr
+                 break;
+             }
+             const auto next = DescribeDescriptorOffset(read->Arg(1));
+-            contiguous = next.index == offset.index && next.scale == 8 && next.offset == dw;
++            contiguous = next.index == offset.index && next.scale == stride_dw &&
++                         next.offset == offset_dw + dw;
+         }
+         bool scalar_source = true;
+         for (u32 dw = 0; dw < 4; ++dw) {
+@@ -494,6 +500,36 @@ static void DiscoverBufferImageArrays(ResourceDiscoveryList& resources, const Pr
+         }
+         MarkReadConstBufferSharpSources(resource.image_array_buffer);
+         resource.image_array_index = offset.index;
++        resource.image_array_stride_dw = static_cast<u32>(stride_dw);
++        resource.image_array_offset_dw = static_cast<u32>(offset_dw);
++        if (std::getenv("SHADPS4_RT_DUMP_DIR")) {
++            static std::set<u64> logged;
++            if (logged.insert(pgm_hash).second) {
++                auto* index_inst = offset.index.TryInst();
++                std::string kind = index_inst ? std::string{IR::NameOf(index_inst->GetOpcode())}
++                                              : std::string{"immediate"};
++                std::string detail;
++                auto* rcb = index_inst;
++                if (rcb && rcb->GetOpcode() == IR::Opcode::BitwiseAnd32) {
++                    rcb = rcb->Arg(0).TryInst();
++                }
++                if (rcb && rcb->GetOpcode() == IR::Opcode::ReadConstBuffer) {
++                    const auto rcb_offset = DescribeDescriptorOffset(rcb->Arg(1));
++                    auto* rcb_table = rcb->Arg(0).TryInst();
++                    detail = fmt::format(
++                        "rcb_offset_scale={} rcb_offset_const={} rcb_offset_base_op={} table_op={}",
++                        rcb_offset.scale, rcb_offset.offset,
++                        rcb_offset.index.TryInst()
++                            ? IR::NameOf(rcb_offset.index.TryInst()->GetOpcode())
++                            : "none",
++                        rcb_table ? IR::NameOf(rcb_table->GetOpcode()) : "imm");
++                }
++                LOG_WARNING(Render_Recompiler,
++                            "DBG table index shape: shader={:#x} stride_dw={} offset_dw={} "
++                            "index_op={} {}",
++                            pgm_hash, stride_dw, offset_dw, kind, detail);
++            }
++        }
+     }
+     for (const auto& resource : resources) {
+         if (resource.image_array_index.IsEmpty()) {
+@@ -522,7 +558,7 @@ ResourceDiscoveryList ResourceDiscoverPass(IR::Program& program, const Profile&
+             }
+         }
+     }
+-    DiscoverBufferImageArrays(sharp_usages, profile);
++    DiscoverBufferImageArrays(sharp_usages, profile, program.info.pgm_hash);
+     return sharp_usages;
+ }
+ 
+diff --git a/src/shader_recompiler/ir/passes/resource_pass.h b/src/shader_recompiler/ir/passes/resource_pass.h
+index b0ea787e..d9e0c1ce 100644
+--- a/src/shader_recompiler/ir/passes/resource_pass.h
++++ b/src/shader_recompiler/ir/passes/resource_pass.h
+@@ -32,6 +32,8 @@ struct ResourceDiscovery {
+     std::array<SharpReference, 2> sharps;
+     SharpReference image_array_buffer{};
+     IR::Value image_array_index{};
++    u32 image_array_stride_dw{};
++    u32 image_array_offset_dw{};
+ };
+ using ResourceDiscoveryList = boost::container::small_vector<ResourceDiscovery, 32>;
+ 
+diff --git a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+index a014edf1..162607dd 100644
+--- a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+@@ -1,6 +1,9 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <limits>
+ #include <optional>
+ #include "shader_recompiler/info.h"
+@@ -116,6 +119,9 @@ public:
+         const u32 index{Add(image_resources, desc, [&desc](const auto& existing) {
+             return desc.sharp_fetch == existing.sharp_fetch &&
+                    desc.descriptor_count == existing.descriptor_count &&
++                   desc.descriptor_stride_dw == existing.descriptor_stride_dw &&
++                   desc.descriptor_offset_dw == existing.descriptor_offset_dw &&
++                   desc.descriptor_expected_type == existing.descriptor_expected_type &&
+                    desc.is_array == existing.is_array &&
+                    desc.mip_fallback_mode == existing.mip_fallback_mode &&
+                    desc.constant_mip_index == existing.constant_mip_index &&
+@@ -240,15 +246,20 @@ static std::optional<ImageResource> PrepareBufferImageArray(const ResourceDiscov
+         .sharp_fetch = ConstructSharpFetch<AmdGpu::Buffer>(resource.image_array_buffer),
+     };
+     const auto table = source.GetSharp(info);
+-    const u64 count = table.GetSize() / sizeof(AmdGpu::Image);
++    const u64 record_size = u64{resource.image_array_stride_dw} * 4;
++    const u64 table_count = record_size != 0 ? table.GetSize() / record_size : 0;
++    constexpr u64 MaxTableDescriptors = 6144;
++    const u64 count = std::min(table_count, MaxTableDescriptors);
+     if (!table || table.base_address == 0 || table.swizzle_enable || count == 0 ||
+-        table.GetSize() % sizeof(AmdGpu::Image) != 0) {
++        table.GetSize() % record_size != 0) {
+         LOG_WARNING(Render_Recompiler, "Unsupported image descriptor table: size={:#x}",
+                     table.GetSize());
+         return std::nullopt;
+     }
+     for (const auto& image : info.images) {
+         if (image.descriptor_count == count + 1 &&
++            image.descriptor_stride_dw == resource.image_array_stride_dw &&
++            image.descriptor_offset_dw == resource.image_array_offset_dw &&
+             image.descriptor_table.sharp_fetch == source.sharp_fetch) {
+             return image;
+         }
+@@ -268,6 +279,8 @@ static std::optional<ImageResource> PrepareBufferImageArray(const ResourceDiscov
+     image.sharp_fetch.summary = SharpFetch<AmdGpu::Image>::Summary::SingleLoad;
+     image.sharp_fetch.offsets[0] = base;
+     image.descriptor_count = static_cast<u32>(count + 1);
++    image.descriptor_stride_dw = resource.image_array_stride_dw;
++    image.descriptor_offset_dw = resource.image_array_offset_dw;
+     image.descriptor_table = source;
+     info.srt_info.flattened_bufsize_dw += image.descriptor_count * 8;
+     info.flattened_ud_buf.resize(info.srt_info.flattened_bufsize_dw);
+@@ -278,6 +291,56 @@ static std::optional<ImageResource> PrepareBufferImageArray(const ResourceDiscov
+     return image;
+ }
+ 
++static bool IsCubeFaceOpcode(IR::Opcode opcode) {
++    switch (opcode) {
++    case IR::Opcode::CubeFaceIndex:
++    case IR::Opcode::CubeFaceCoordS:
++    case IR::Opcode::CubeFaceCoordT:
++    case IR::Opcode::CubeFaceMajorAxis:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static u32 InferTableSiteViewType(const IR::Inst& inst, bool is_array) {
++    if (inst.GetOpcode() != IR::Opcode::ImageSampleRaw) {
++        return 0;
++    }
++    boost::container::small_vector<const IR::Inst*, 64> stack;
++    boost::container::small_vector<const IR::Inst*, 64> seen;
++    for (size_t i = 2; i < 5; ++i) {
++        if (const auto* body = inst.Arg(i).TryInst()) {
++            stack.push_back(body);
++        }
++    }
++    while (!stack.empty() && seen.size() < 512) {
++        const IR::Inst* current = stack.back();
++        stack.pop_back();
++        if (std::ranges::find(seen, current) != seen.end()) {
++            continue;
++        }
++        seen.push_back(current);
++        if (IsCubeFaceOpcode(current->GetOpcode())) {
++            return u32(AmdGpu::ImageType::Cube);
++        }
++        for (size_t i = 0; i < current->NumArgs(); ++i) {
++            if (const auto* arg = current->Arg(i).TryInst()) {
++                stack.push_back(arg);
++            }
++        }
++    }
++    return is_array ? u32(AmdGpu::ImageType::Color2DArray) : 0u;
++}
++
++static std::optional<u32> DbgForcedTableIndex() {
++    static const char* const value = std::getenv("SHADPS4_DBG_TABLE_INDEX");
++    if (!value || !*value) {
++        return std::nullopt;
++    }
++    return static_cast<u32>(std::strtoul(value, nullptr, 10));
++}
++
+ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
+                      const Profile& profile) {
+     IR::Inst& inst = *resource.user;
+@@ -295,7 +358,10 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+         .sharp_fetch =
+             array ? array->sharp_fetch : ConstructSharpFetch<AmdGpu::Image>(resource.sharps[0]),
+         .descriptor_count = array ? array->descriptor_count : 0,
++        .descriptor_stride_dw = array ? array->descriptor_stride_dw : 0,
++        .descriptor_offset_dw = array ? array->descriptor_offset_dw : 0,
+         .descriptor_table = array ? array->descriptor_table : BufferResource{},
++        .descriptor_expected_type = array ? InferTableSiteViewType(inst, bool(inst_info.is_array)) : 0u,
+         .is_depth = bool(inst_info.is_depth),
+         .is_atomic = is_atomic,
+         .is_array = bool(inst_info.is_array),
+@@ -380,19 +446,126 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+ 
+     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+ 
++    if (array && std::getenv("SHADPS4_RT_DUMP_DIR")) {
++        auto* index_inst = resource.image_array_index.TryInst();
++        if (index_inst && index_inst->GetOpcode() == IR::Opcode::BitwiseAnd32) {
++            index_inst = index_inst->Arg(0).TryInst();
++        }
++        if (index_inst && index_inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
++            const auto table_arg = index_inst->Arg(0);
++            Info::DbgIndexBuffer entry{};
++            bool valid = false;
++            if (table_arg.IsImmediate()) {
++                entry.is_binding = true;
++                entry.binding = table_arg.U32();
++                valid = true;
++            } else if (auto* composite = table_arg.TryInst();
++                       composite && composite->GetOpcode() == IR::Opcode::CompositeConstructU32x4) {
++                SharpReference ref{};
++                ref.num_dwords = 4;
++                for (u32 k = 0; k < 4; ++k) {
++                    ref.dwords[k] = composite->Arg(k);
++                }
++                entry.resource.sharp_fetch = ConstructSharpFetch<AmdGpu::Buffer>(ref);
++                valid = true;
++            }
++            if (valid) {
++                bool known = false;
++                for (const auto& other : info.dbg_index_buffers) {
++                    known |= other.is_binding == entry.is_binding &&
++                             other.binding == entry.binding &&
++                             other.resource.sharp_fetch == entry.resource.sharp_fetch;
++                }
++                if (!known) {
++                    info.dbg_index_buffers.push_back(entry);
++                    LOG_WARNING(Render_Recompiler,
++                                "DBG table index buffer: shader={:#x} is_binding={} binding={}",
++                                info.pgm_hash, entry.is_binding, entry.binding);
++                }
++            }
++        }
++    }
++
++    static const char* const dbg_carrier_mode = std::getenv("SHADPS4_DBG_INDEX_COLOR");
++    if (array && dbg_carrier_mode && info.hw_stage == HwStage::Fragment &&
++        (std::strcmp(dbg_carrier_mode, "offset") == 0 ||
++         std::strcmp(dbg_carrier_mode, "value") == 0)) {
++        static const char* const site_env = std::getenv("SHADPS4_DBG_INDEX_SITE");
++        const u32 wanted_site = site_env ? static_cast<u32>(std::strtoul(site_env, nullptr, 10)) : 0;
++        const u32 site = info.dbg_table_site_counter++;
++        if (site == wanted_site) {
++            const bool offset_mode = std::strcmp(dbg_carrier_mode, "offset") == 0;
++            const IR::Inst* index_inst = resource.image_array_index.TryInst();
++            if (index_inst && index_inst->GetOpcode() == IR::Opcode::BitwiseAnd32) {
++                index_inst = index_inst->Arg(0).TryInst();
++            }
++            IR::U32 carrier{resource.image_array_index};
++            bool usable = true;
++            if (offset_mode) {
++                if (index_inst && index_inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
++                    carrier = IR::U32{index_inst->Arg(1)};
++                } else {
++                    usable = false;
++                }
++            }
++            if (usable) {
++                info.mrt_mask |= 1u;
++                const auto component = [&](u32 shift) {
++                    const IR::U32 field =
++                        ir.BitFieldExtract(carrier, ir.Imm32(shift), ir.Imm32(10u), false);
++                    return ir.FPMul(IR::F32{ir.ConvertUToF(32, 32, field)},
++                                    ir.Imm32(1.0f / 1023.0f));
++                };
++                ir.SetAttribute(IR::Attribute::RenderTarget0, component(0), 0);
++                ir.SetAttribute(IR::Attribute::RenderTarget0, component(10), 1);
++                ir.SetAttribute(IR::Attribute::RenderTarget0, component(20), 2);
++                ir.SetAttribute(IR::Attribute::RenderTarget0, ir.Imm32(1.0f), 3);
++            }
++            LOG_WARNING(Render_Recompiler,
++                        "DBG index carrier: shader={:#x} site={} mode={} usable={} index_op={}",
++                        info.pgm_hash, site, dbg_carrier_mode, usable,
++                        index_inst ? IR::NameOf(index_inst->GetOpcode()) : "none");
++        }
++    }
++
+     if (array) {
+-        for (const auto value : resource.sharps[0].dwords) {
+-            auto* read = value.TryInst();
++        for (u32 dw = 0; dw < resource.sharps[0].dwords.size(); ++dw) {
++            auto* read = resource.sharps[0].dwords[dw].TryInst();
+             if (read && read->GetOpcode() == IR::Opcode::ReadConstBuffer) {
+                 IR::IREmitter reader{*read->GetParent(),
+                                      IR::Block::InstructionList::s_iterator_to(*read)};
++                const auto forced = DbgForcedTableIndex();
++                IR::U32 packed_offset = reader.Imm32(0);
++                if (forced) {
++                    packed_offset = reader.Imm32(*forced * 8 + dw);
++                } else {
++                    packed_offset = reader.IAdd(
++                        reader.ShiftLeftLogical(IR::U32{resource.image_array_index},
++                                                reader.Imm32(3)),
++                        reader.Imm32(dw));
++                }
+                 read->ReplaceUsesWith(reader.ReadConstArray(
+-                    reader.Imm32(array->sharp_fetch.offsets[0]), IR::U32{read->Arg(1)},
++                    reader.Imm32(array->sharp_fetch.offsets[0]), packed_offset,
+                     reader.Imm32((array->descriptor_count - 1) * 8)));
+             }
+         }
+     }
+ 
++    const auto checked_index = [&](const IR::U32& index) -> IR::U32 {
++        static const bool disabled = std::getenv("SHADPS4_DBG_NO_CHECKED_INDEX") != nullptr;
++        if (disabled) {
++            return index;
++        }
++        const IR::U32 slot_offset =
++            ir.IAdd(ir.ShiftLeftLogical(index, ir.Imm32(3u)), ir.Imm32(3u));
++        const IR::U32 type_word{ir.ReadConstArray(ir.Imm32(array->sharp_fetch.offsets[0]),
++                                                  slot_offset,
++                                                  ir.Imm32((array->descriptor_count - 1) * 8))};
++        const IR::U1 valid =
++            ir.INotEqual(ir.ShiftRightLogical(type_word, ir.Imm32(28u)), ir.Imm32(0u));
++        return IR::U32{ir.Select(valid, index, ir.Imm32(array->descriptor_count - 1))};
++    };
++
+     if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
+         auto& lod_prod = resource.sharps[1].post_op_data.lod_prod;
+         const u32 sampler_binding = descriptors.Add(SamplerResource{
+@@ -403,11 +576,23 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+             .is_depth = bool(inst_info.is_depth), // true for the _C (compare) opcodes
+         });
+         const auto handle = ir.Imm32(image_binding | sampler_binding << 16);
+-        inst.SetArg(0, array ? ir.ImageDescriptorHandle(handle, IR::U32{resource.image_array_index})
++        const auto forced = DbgForcedTableIndex();
++        IR::U32 table_index{resource.image_array_index.IsEmpty() ? IR::Value{ir.Imm32(0)}
++                                                                 : resource.image_array_index};
++        if (forced) {
++            table_index = ir.Imm32(*forced);
++        }
++        inst.SetArg(0, array ? ir.ImageDescriptorHandle(handle, checked_index(table_index))
+                              : IR::Value{handle});
+     } else {
+         const auto handle = ir.Imm32(image_binding);
+-        inst.SetArg(0, array ? ir.ImageDescriptorHandle(handle, IR::U32{resource.image_array_index})
++        const auto forced = DbgForcedTableIndex();
++        IR::U32 table_index{resource.image_array_index.IsEmpty() ? IR::Value{ir.Imm32(0)}
++                                                                 : resource.image_array_index};
++        if (forced) {
++            table_index = ir.Imm32(*forced);
++        }
++        inst.SetArg(0, array ? ir.ImageDescriptorHandle(handle, checked_index(table_index))
+                              : IR::Value{handle});
+     }
+ }
+@@ -912,6 +1097,27 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
+     if (sampler.force_degamma && image.GetNumberFmt() != AmdGpu::NumberFormat::Srgb) {
+         converted = ApplyForceDegamma(ir, texel);
+     }
++    static const char* const dbg_index_color = std::getenv("SHADPS4_DBG_INDEX_COLOR");
++    if (dbg_index_color && std::strcmp(dbg_index_color, "1") == 0 &&
++        image_res.descriptor_count != 0) {
++        if (const IR::Inst* descriptor = handle.TryInst();
++            descriptor && descriptor->GetOpcode() == IR::Opcode::ImageDescriptorHandle) {
++            const IR::U32 index{descriptor->Arg(1)};
++            const IR::U1 is_zero = ir.IEqual(index, ir.Imm32(0u));
++            const IR::U1 out_of_range =
++                ir.IGreaterThanEqual(index, ir.Imm32(image_res.descriptor_count - 1), false);
++            const IR::U32 hashed = ir.BitwiseAnd(ir.IMul(index, ir.Imm32(35u)), ir.Imm32(255u));
++            const IR::F32 green_value =
++                ir.FPAdd(ir.Imm32(0.25f),
++                         ir.FPMul(ir.Imm32(0.75f / 255.0f), IR::F32{ir.ConvertUToF(32, 32, hashed)}));
++            const IR::F32 red = IR::F32{ir.Select(is_zero, ir.Imm32(1.0f), ir.Imm32(0.0f))};
++            const IR::F32 blue = IR::F32{ir.Select(out_of_range, ir.Imm32(1.0f), ir.Imm32(0.0f))};
++            const IR::F32 green = IR::F32{ir.Select(
++                is_zero, ir.Imm32(0.0f),
++                ir.Select(out_of_range, ir.Imm32(0.0f), green_value))};
++            converted = ir.CompositeConstruct(red, green, blue, ir.Imm32(1.0f));
++        }
++    }
+     inst.ReplaceUsesWith(converted);
+ }
+ 
+diff --git a/src/shader_recompiler/recompiler.cpp b/src/shader_recompiler/recompiler.cpp
+index 9f7de5ef..405f43e3 100644
+--- a/src/shader_recompiler/recompiler.cpp
++++ b/src/shader_recompiler/recompiler.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
++#include <string>
+ #include <unordered_map>
+ 
+ #include "common/logging/classes.h"
+@@ -138,6 +140,106 @@ IR::Program CloneProgram(const IR::Program& program, Pools& pools) {
+     return new_program;
+ }
+ 
++static void ClassifyManualInterpolation(IR::Program& program) {
++    Info& info = program.info;
++    if (info.sw_stage != SwStage::Fragment || info.fs_manual_interp_mask == 0) {
++        return;
++    }
++    std::unordered_map<const IR::Inst*, u32> float_view;
++    std::unordered_map<const IR::Inst*, u32> int_view;
++    u32 packed_mask = 0;
++    std::array<std::string, IR::NumParams> packed_reason;
++    const auto merge = [](std::unordered_map<const IR::Inst*, u32>& map, const IR::Inst* inst,
++                          u32 mask) {
++        u32& entry = map[inst];
++        const bool changed = (entry | mask) != entry;
++        entry |= mask;
++        return changed;
++    };
++    const auto mask_of = [](const std::unordered_map<const IR::Inst*, u32>& map,
++                            const IR::Value& value) {
++        const IR::Inst* inst = value.TryInst();
++        if (!inst) {
++            return 0u;
++        }
++        const auto it = map.find(inst);
++        return it == map.end() ? 0u : it->second;
++    };
++    bool changed = true;
++    for (u32 iteration = 0; changed && iteration < 16; ++iteration) {
++        changed = false;
++        for (const IR::Block* block : program.blocks) {
++            for (const IR::Inst& inst : block->Instructions()) {
++                switch (inst.GetOpcode()) {
++                case IR::Opcode::GetAttribute: {
++                    const IR::Attribute attribute = inst.Arg(0).Attribute();
++                    if (IR::IsParam(attribute)) {
++                        const u32 index = u32(attribute) - u32(IR::Attribute::Param0);
++                        const u32 bit = 1u << index;
++                        if (info.fs_manual_interp_mask & bit) {
++                            changed |= merge(float_view, &inst, bit);
++                        }
++                    }
++                    break;
++                }
++                case IR::Opcode::Phi:
++                    for (size_t i = 0; i < inst.NumArgs(); ++i) {
++                        changed |= merge(float_view, &inst, mask_of(float_view, inst.Arg(i)));
++                        changed |= merge(int_view, &inst, mask_of(int_view, inst.Arg(i)));
++                    }
++                    break;
++                case IR::Opcode::SelectF32:
++                    changed |= merge(float_view, &inst, mask_of(float_view, inst.Arg(1)));
++                    changed |= merge(float_view, &inst, mask_of(float_view, inst.Arg(2)));
++                    break;
++                case IR::Opcode::SelectU32:
++                    changed |= merge(int_view, &inst, mask_of(int_view, inst.Arg(1)));
++                    changed |= merge(int_view, &inst, mask_of(int_view, inst.Arg(2)));
++                    break;
++                case IR::Opcode::BitCastU32F32:
++                    changed |= merge(int_view, &inst, mask_of(float_view, inst.Arg(0)));
++                    break;
++                case IR::Opcode::BitCastF32U32:
++                    changed |= merge(float_view, &inst, mask_of(int_view, inst.Arg(0)));
++                    break;
++                case IR::Opcode::SetVectorRegister:
++                case IR::Opcode::SetScalarRegister:
++                    break;
++                default:
++                    for (size_t i = 0; i < inst.NumArgs(); ++i) {
++                        const u32 m = mask_of(int_view, inst.Arg(i));
++                        for (u32 bit_index = 0; bit_index < IR::NumParams; ++bit_index) {
++                            if ((m >> bit_index & 1) && !(packed_mask >> bit_index & 1)) {
++                                packed_reason[bit_index] = std::string{IR::NameOf(inst.GetOpcode())};
++                            }
++                        }
++                        packed_mask |= m;
++                    }
++                    break;
++                }
++            }
++        }
++    }
++    std::string smooth_list;
++    std::string packed_list;
++    for (u32 i = 0; i < IR::NumParams; ++i) {
++        const u32 bit = 1u << i;
++        if (!(info.fs_manual_interp_mask & bit)) {
++            continue;
++        }
++        if (packed_mask & bit) {
++            packed_list += fmt::format(" {}({})", i, packed_reason[i]);
++        } else if (info.fs_interpolation[i].primary == Qualifier::Flat) {
++            info.fs_interpolation[i].primary = Qualifier::Smooth;
++            smooth_list += fmt::format(" {}", i);
++        }
++    }
++    if (std::getenv("SHADPS4_RT_DUMP_DIR")) {
++        LOG_WARNING(Render_Recompiler, "DBG manual interpolation: shader={:#x} smooth=[{} ] flat_packed=[{} ]",
++                    info.pgm_hash, smooth_list, packed_list);
++    }
++}
++
+ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
+                              RuntimeInfo& runtime_info, const Profile& profile) {
+     // Ensure first instruction is expected.
+@@ -185,6 +287,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
+     }
+     Shader::Optimization::SsaRewritePass(program);
+     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
++    ClassifyManualInterpolation(program);
+     Shader::Optimization::ReadLaneEliminationPass(program);
+     if (info.sw_stage == SwStage::TessellationControl) {
+         Shader::Optimization::TessellationPreprocess(program, runtime_info);
+@@ -225,6 +328,31 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
+     Shader::Optimization::SsaRewritePass(program);
+     Shader::Optimization::SharedMemoryBarrierPass(program, runtime_info, profile);
+     Shader::Optimization::DeadCodeEliminationPass(program);
++    if (info.hw_stage == HwStage::Fragment && std::getenv("SHADPS4_DBG_SHADER_ID")) {
++        const auto color = DbgShaderIdColor(info.pgm_hash);
++        u32 table_sites = 0;
++        for (const auto& image : info.images) {
++            table_sites += image.descriptor_count != 0;
++        }
++        std::string manual;
++        for (u32 i = 0; i < IR::NumParams; ++i) {
++            if (info.fs_manual_interp_mask & (1u << i)) {
++                manual += fmt::format(
++                    " {}{}", i, info.fs_interpolation[i].primary == Qualifier::Smooth ? "S" : "F");
++            }
++        }
++        const auto flags = runtime_info.hw.fs.addr_flags;
++        LOG_WARNING(Render_Recompiler,
++                    "DBG shader id: fs={:#x} rgb={},{},{} rts={:#x} table_sites={} "
++                    "manual_interp_attrs=[{} ] bary=[persp_sample={} persp_center={} "
++                    "persp_centroid={} pull={} linear_sample={} linear_center={} "
++                    "linear_centroid={}]",
++                    info.pgm_hash, color[0], color[1], color[2], info.mrt_mask, table_sites, manual,
++                    u32(flags.persp_sample_ena), u32(flags.persp_center_ena),
++                    u32(flags.persp_centroid_ena), u32(flags.persp_pull_model_ena),
++                    u32(flags.linear_sample_ena), u32(flags.linear_center_ena),
++                    u32(flags.linear_centroid_ena));
++    }
+     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
+     Shader::Optimization::LowerHardwareIntrinsics(program);
+     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
+diff --git a/src/shader_recompiler/resource.h b/src/shader_recompiler/resource.h
+index 9542035f..69570277 100644
+--- a/src/shader_recompiler/resource.h
++++ b/src/shader_recompiler/resource.h
+@@ -129,6 +129,9 @@ enum class MipStorageFallbackMode : u16 {
+ struct ImageResource {
+     SharpFetch<AmdGpu::Image> sharp_fetch{};
+     u32 descriptor_count{};
++    u32 descriptor_stride_dw{};
++    u32 descriptor_offset_dw{};
++    u32 descriptor_expected_type{};
+     BufferResource descriptor_table{};
+     bool is_depth{};
+     bool is_atomic{};
+@@ -141,6 +144,14 @@ struct ImageResource {
+     u32 post_op_dw1_mask{};
+ 
+     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
++        if (descriptor_expected_type != 0) {
++            for (u32 i = 0; i < descriptor_count; ++i) {
++                if (const auto image = GetSharp(info, i);
++                    image && u32(image.GetViewType(is_array)) == descriptor_expected_type) {
++                    return image;
++                }
++            }
++        }
+         for (u32 i = 0; i < descriptor_count; ++i) {
+             if (const auto image = GetSharp(info, i); image) {
+                 return image;
+@@ -185,6 +196,13 @@ struct ImageResource {
+         return true;
+     }
+ 
++    u32 ActiveBindings(const auto& info) const {
++        if (descriptor_count != 0) {
++            return info.TableExtent(*this);
++        }
++        return NumBindings(info);
++    }
++
+     u32 NumBindings(const auto& info) const {
+         if (descriptor_count != 0) {
+             return descriptor_count;
+diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
+index e95cb838..a9c73856 100644
+--- a/src/video_core/amdgpu/liverpool.cpp
++++ b/src/video_core/amdgpu/liverpool.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "video_core/dbg_prof.h"
+ #include <boost/preprocessor/stringize.hpp>
+ 
+ #include "common/assert.h"
+@@ -849,6 +850,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
+                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
+                 if (vo_port->IsVoLabel(wait_addr) &&
+                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
++                    DbgProf::Scope prof_vo{DbgProf::VoWait};
+                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+                     break;
+                 }
+diff --git a/src/video_core/buffer_cache/buffer.cpp b/src/video_core/buffer_cache/buffer.cpp
+index f601c277..b608a2a9 100644
+--- a/src/video_core/buffer_cache/buffer.cpp
++++ b/src/video_core/buffer_cache/buffer.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "video_core/dbg_prof.h"
+ #include <numeric>
+ 
+ #include "common/alignment.h"
+@@ -287,6 +288,7 @@ bool StreamBuffer::WaitPendingOperations(u64 requested_upper_bound, bool allow_w
+         if (!scheduler.IsFree(watch.tick) && !allow_wait) {
+             return false;
+         }
++        DbgProf::Scope prof_stream_wait{DbgProf::StreamWait};
+         scheduler.Wait(watch.tick);
+         wait_bound = watch.upper_bound;
+         ++wait_cursor;
+diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
+index 4a741c97..6b11ccae 100644
+--- a/src/video_core/buffer_cache/buffer_cache.cpp
++++ b/src/video_core/buffer_cache/buffer_cache.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "video_core/dbg_prof.h"
+ #include <algorithm>
+ #include <magic_enum/magic_enum.hpp>
+ #include <xxhash.h>
+@@ -207,6 +208,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
+     if (async) {
+         scheduler.DeferOperation(std::move(write_data));
+     } else {
++        DbgProf::Scope prof_fin{DbgProf::FinishBufferRead};
+         scheduler.Finish();
+         write_data();
+     }
+@@ -214,12 +216,15 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
+ 
+ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
+                                                         ObtainBufferFlags flags) {
++    DbgProf::Scope prof_obtain{size > STREAM_THRESHOLD ? DbgProf::ObtainBufferBig
++                                                       : DbgProf::ObtainBufferOther};
+     const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
+     const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
+     const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
+     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
+     if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
+         !IsRegionGpuModified(device_addr, size)) {
++        DbgProf::Scope prof_stream{DbgProf::ObtainBufferStream};
+         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
+         memory->CopySparseMemory(device_addr, data, size);
+         stream_buffer.Commit();
+@@ -230,9 +235,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+     const auto* arena = GetArena(first_block, last_block);
+     EnsureResident(arena, first_block, last_block);
+     if (is_written) {
++        DbgProf::Scope prof_dirty{DbgProf::MarkGpuDirty};
+         texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
+     }
+-    SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
++    {
++        DbgProf::Scope prof_sync{DbgProf::SyncMemory};
++        SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
++    }
+     if (is_written) {
+         gpu_modified_ranges.Add(device_addr, size);
+     }
+diff --git a/src/video_core/buffer_cache/fault_manager.cpp b/src/video_core/buffer_cache/fault_manager.cpp
+index e7b3adba..d1c5a489 100644
+--- a/src/video_core/buffer_cache/fault_manager.cpp
++++ b/src/video_core/buffer_cache/fault_manager.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "video_core/dbg_prof.h"
+ #include "common/div_ceil.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "video_core/buffer_cache/fault_manager.h"
+@@ -86,6 +87,7 @@ FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler&
+ 
+ void FaultManager::ProcessFaultBuffer() {
+     if (u64 wait_tick = fault_areas[current_area]) {
++        DbgProf::Scope prof_fault_wait{DbgProf::FaultWait};
+         scheduler.Wait(wait_tick);
+         scheduler.PopPendingOperations();
+     }
+diff --git a/src/video_core/dbg_prof.h b/src/video_core/dbg_prof.h
+new file mode 100644
+index 00000000..3f808e8c
+--- /dev/null
++++ b/src/video_core/dbg_prof.h
+@@ -0,0 +1,118 @@
++// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include "common/types.h"
++
++namespace DbgProf {
++
++enum Cat : u32 {
++    Draw,
++    Dispatch,
++    BindResources,
++    BindBuffers,
++    ObtainBufferBig,
++    ObtainBufferStream,
++    ObtainBufferOther,
++    MarkGpuDirty,
++    SyncMemory,
++    PrepareTextures,
++    TableHit,
++    TableRebuild,
++    BindTextures,
++    PipeBindRes,
++    GetPipeline,
++    DrawCall,
++    DispatchCall,
++    BeginRendering,
++    PrepareRenderState,
++    DynamicState,
++    VertexIndexBind,
++    SchedBeginRendering,
++    Flush,
++    Wait,
++    VoWait,
++    ResetBindings,
++    StreamWait,
++    FaultWait,
++    Finish,
++    MappedCalc,
++    FlatbufCopy,
++    BufAccessed,
++    InvalidateFromGpu,
++    TableTouch,
++    FinishDownloadImages,
++    FinishBufferRead,
++    FinishTexA,
++    FinishTexB,
++    ReadPacked,
++    ReadDescriptor,
++    ReadGuestFault,
++    Count,
++};
++
++inline constexpr std::array<const char*, Count> Names = {
++    "Draw",          "Dispatch",    "BindResources", "BindBuffers",  "ObtainBig",
++    "ObtainStream",  "ObtainOther", "MarkGpuDirty",  "SyncMemory",   "PrepareTextures",
++    "TableHit",      "TableRebuild", "BindTextures", "PipeBindRes",  "GetPipeline",
++    "DrawCall",      "DispatchCall", "BeginRendering", "PrepRenderState", "DynState",
++    "VtxIdxBind",    "SchedBeginRend", "Flush",      "Wait",         "VoWait",
++    "ResetBindings", "StreamWait", "FaultWait", "Finish", "MappedCalc", "FlatbufCopy",
++    "BufAccessed", "InvalidateFromGpu", "TableTouch",
++    "FinDlImages", "FinBufRead", "FinTexA", "FinTexB",
++    "ReadPacked", "ReadDescr", "ReadGuestFault",
++};
++
++struct Counters {
++    std::array<std::atomic<u64>, Count> ns{};
++    std::array<std::atomic<u64>, Count> calls{};
++};
++
++inline Counters& Get() {
++    static Counters counters;
++    return counters;
++}
++
++inline bool Enabled() {
++    static const bool enabled = [] {
++        const char* v = std::getenv("SHADPS4_DBG_FPS");
++        return v && std::atoi(v) >= 2;
++    }();
++    return enabled;
++}
++
++inline u64 Now() {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                std::chrono::steady_clock::now().time_since_epoch())
++                                .count());
++}
++
++class Scope {
++public:
++    explicit Scope(Cat cat_) : cat{cat_}, start{Enabled() ? Now() : 0} {}
++    ~Scope() {
++        if (start) {
++            Get().ns[cat].fetch_add(Now() - start, std::memory_order_relaxed);
++            Get().calls[cat].fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++    Scope(const Scope&) = delete;
++    Scope& operator=(const Scope&) = delete;
++
++private:
++    Cat cat;
++    u64 start;
++};
++
++inline void Count1(Cat cat) {
++    if (Enabled()) {
++        Get().calls[cat].fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
++} // namespace DbgProf
+diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+index 5addcb00..28b3db62 100644
+--- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include <boost/container/small_vector.hpp>
+ 
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
+ #include "shader_recompiler/info.h"
+ #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -47,6 +50,10 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+         });
+     }
+     for (const auto& image : info->images) {
++        if (image.descriptor_count != 0) {
++            table_counts.push_back(image.descriptor_count);
++            continue;
++        }
+         const u32 num_bindings = image.NumBindings(*info);
+         bindings.push_back({
+             .binding = binding,
+@@ -76,6 +83,16 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+     const auto flags = uses_push_descriptors
+                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                            : vk::DescriptorSetLayoutCreateFlagBits{};
++    if (const char* dump_dir = std::getenv("SHADPS4_RT_DUMP_DIR"); dump_dir && *dump_dir) {
++        std::ofstream layout_file{std::filesystem::path{dump_dir} / "last_pipeline" / "layout.txt"};
++        layout_file << fmt::format("push_descriptors={} binding_count_max={}\n",
++                                   uses_push_descriptors, binding);
++        for (const auto& entry : bindings) {
++            layout_file << fmt::format("binding={} type={} count={} stages={}\n", entry.binding,
++                                       vk::to_string(entry.descriptorType), entry.descriptorCount,
++                                       vk::to_string(entry.stageFlags));
++        }
++    }
+     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
+         .flags = flags,
+         .bindingCount = static_cast<u32>(bindings.size()),
+@@ -89,10 +106,14 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+                vk::to_string(descriptor_set_result));
+     desc_layout = std::move(descriptor_set);
+ 
+-    const vk::DescriptorSetLayout set_layout = *desc_layout;
++    boost::container::small_vector<vk::DescriptorSetLayout, 4> set_layouts;
++    set_layouts.push_back(*desc_layout);
++    for (const u32 table_count : table_counts) {
++        set_layouts.push_back(desc_heap.GetTableLayout(table_count));
++    }
+     const vk::PipelineLayoutCreateInfo layout_info = {
+-        .setLayoutCount = 1U,
+-        .pSetLayouts = &set_layout,
++        .setLayoutCount = static_cast<u32>(set_layouts.size()),
++        .pSetLayouts = set_layouts.data(),
+         .pushConstantRangeCount = 1U,
+         .pPushConstantRanges = &push_constants,
+     };
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 7b9bd2e1..ea6b79fc 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -5,6 +5,9 @@
+ #include <utility>
+ #include <boost/container/small_vector.hpp>
+ 
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
+ #include "common/assert.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
+@@ -51,10 +54,14 @@ GraphicsPipeline::GraphicsPipeline(
+         .size = sizeof(Shader::PushData),
+     };
+ 
+-    const vk::DescriptorSetLayout set_layout = *desc_layout;
++    boost::container::small_vector<vk::DescriptorSetLayout, 4> set_layouts;
++    set_layouts.push_back(*desc_layout);
++    for (const u32 table_count : table_counts) {
++        set_layouts.push_back(desc_heap.GetTableLayout(table_count));
++    }
+     const vk::PipelineLayoutCreateInfo layout_info = {
+-        .setLayoutCount = 1U,
+-        .pSetLayouts = &set_layout,
++        .setLayoutCount = static_cast<u32>(set_layouts.size()),
++        .pSetLayouts = set_layouts.data(),
+         .pushConstantRangeCount = 1,
+         .pPushConstantRanges = &push_constants,
+     };
+@@ -501,6 +508,10 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+             });
+         }
+         for (const auto& image : stage->images) {
++            if (image.descriptor_count != 0) {
++                table_counts.push_back(image.descriptor_count);
++                continue;
++            }
+             const u32 num_bindings = image.NumBindings(*stage);
+             bindings.push_back({
+                 .binding = binding,
+@@ -524,6 +535,16 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+     const auto flags = uses_push_descriptors
+                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                            : vk::DescriptorSetLayoutCreateFlagBits{};
++    if (const char* dump_dir = std::getenv("SHADPS4_RT_DUMP_DIR"); dump_dir && *dump_dir) {
++        std::ofstream layout_file{std::filesystem::path{dump_dir} / "last_pipeline" / "layout.txt"};
++        layout_file << fmt::format("push_descriptors={} binding_count_max={}\n",
++                                   uses_push_descriptors, binding);
++        for (const auto& entry : bindings) {
++            layout_file << fmt::format("binding={} type={} count={} stages={}\n", entry.binding,
++                                       vk::to_string(entry.descriptorType), entry.descriptorCount,
++                                       vk::to_string(entry.stageFlags));
++        }
++    }
+     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
+         .flags = flags,
+         .bindingCount = static_cast<u32>(bindings.size()),
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 2b5206e8..0e0ae021 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -1,7 +1,11 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "video_core/dbg_prof.h"
+ #include <algorithm>
++#include <fstream>
++#include <filesystem>
++#include <cstdlib>
+ #include <ranges>
+ 
+ #include "common/hash.h"
+@@ -36,7 +40,7 @@ constexpr static auto SpirvVersion1_6 = 0x00010600U;
+ constexpr static std::array DescriptorHeapSizes = {
+     vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
+     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
+-    vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
++    vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 1048576},
+     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
+     vk::DescriptorPoolSize{vk::DescriptorType::eSampler, 1024},
+ };
+@@ -417,7 +421,17 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
+     if (is_new) {
+         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
+         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
++        if (std::getenv("SHADPS4_DBG_SHADER_ID")) {
++            std::string stages;
++            for (auto stage = 0; stage < MaxShaderStages; ++stage) {
++                if (infos[stage]) {
++                    stages += fmt::format(" {}={:#x}", infos[stage]->hw_stage, infos[stage]->pgm_hash);
++                }
++            }
++            LOG_WARNING(Render_Vulkan, "DBG pipeline {:#x}:{}", pipeline_hash, stages);
++        }
+ 
++        DebugCapturePipeline(false);
+         GraphicsPipeline::SerializationSupport sdata{};
+         it.value() = std::make_unique<GraphicsPipeline>(
+             instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
+@@ -447,6 +461,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
+         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+ 
++        DebugCapturePipeline(true);
+         ComputePipeline::SerializationSupport sdata{};
+         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+                                                        *pipeline_cache, compute_key, *infos[0],
+@@ -695,11 +710,101 @@ void PipelineCache::InitializeDescriptorReader(Shader::Info& info) {
+             return false;
+         }
+         if (buffer_cache.IsRegionGpuModified(address, size)) {
++            DbgProf::Scope prof_read{DbgProf::ReadDescriptor};
+             buffer_cache.ReadMemory(address, size, false, false, true);
+         }
+         memory->CopySparseMemory(address, static_cast<u8*>(destination), size);
+         return true;
+     };
++    info.acquire_packed_table = [this](VAddr address, u64 size, u32 stride_dw, u32 offset_dw,
++                                       u32 count) {
++        return AcquirePackedTable(address, size, stride_dw, offset_dw, count);
++    };
++}
++
++void PipelineCache::DebugCapturePipeline(bool is_compute) {
++    static const char* const dump_dir = std::getenv("SHADPS4_RT_DUMP_DIR");
++    if (!dump_dir || !*dump_dir) {
++        return;
++    }
++    namespace fs = std::filesystem;
++    const fs::path dir = fs::path{dump_dir} / "last_pipeline";
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++    fs::create_directories(dir, ec);
++    std::ofstream summary{dir / "summary.txt"};
++    const auto write_stage = [&](const Shader::Info* info, vk::ShaderModule module) {
++        if (!info) {
++            return;
++        }
++        summary << fmt::format("stage={} hash={:#x}\n", info->hw_stage, info->pgm_hash);
++        const auto it = dbg_spv.find(reinterpret_cast<u64>(static_cast<VkShaderModule>(module)));
++        if (it != dbg_spv.end()) {
++            std::ofstream out{dir / fmt::format("{}_{:#x}.spv", info->hw_stage, info->pgm_hash),
++                              std::ios::binary};
++            out.write(reinterpret_cast<const char*>(it->second.data()),
++                      static_cast<std::streamsize>(it->second.size() * sizeof(u32)));
++        }
++    };
++    if (is_compute) {
++        summary << "kind=compute\n";
++        write_stage(infos[0], modules[0]);
++    } else {
++        summary << fmt::format(
++            "kind=graphics prim_type={} num_color_attachments={} mrt_mask={:#x} num_samples={} "
++            "patch_control_points={}\n",
++            static_cast<u32>(graphics_key.prim_type), graphics_key.num_color_attachments,
++            graphics_key.mrt_mask, graphics_key.num_samples, graphics_key.patch_control_points);
++        for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
++            write_stage(infos[stage], modules[stage]);
++        }
++    }
++    summary.flush();
++}
++
++Shader::Info::PackedTableRef PipelineCache::AcquirePackedTable(VAddr address, u64 size,
++                                                               u32 stride_dw, u32 offset_dw,
++                                                               u32 count) {
++    auto& table = packed_tables[std::make_tuple(address, size, stride_dw, offset_dw, count)];
++    if (table.refreshed_frame == frame_counter && !table.packed.empty()) {
++        return {table.packed.data(), table.generation, table.extent};
++    }
++    table.refreshed_frame = frame_counter;
++    auto* memory = Core::Memory::Instance();
++    const u64 record_size = u64{stride_dw} * 4;
++    const u64 offset_bytes = u64{offset_dw} * 4;
++    std::vector<u32> packed(u64{count} * 8 + 8, 0u);
++    if (memory->IsValidGpuMapping(address, size)) {
++        if (buffer_cache.IsRegionGpuModified(address, size)) {
++            DbgProf::Scope prof_read{DbgProf::ReadPacked};
++            buffer_cache.ReadMemory(address, size, false, false, true);
++        }
++        table.scratch.resize((size + 3) / 4);
++        auto* bytes = reinterpret_cast<u8*>(table.scratch.data());
++        memory->CopySparseMemory(address, bytes, size);
++        for (u64 i = 0; i < count && (i + 1) * record_size <= size; ++i) {
++            std::memcpy(packed.data() + i * 8, bytes + i * record_size + offset_bytes,
++                        8 * sizeof(u32));
++        }
++    }
++    if (table.packed.empty() || packed != table.packed) {
++        table.packed = std::move(packed);
++        ++table.generation;
++        u32 extent = 0;
++        for (u32 i = count; i > 0; --i) {
++            const u32* slot = table.packed.data() + u64{i - 1} * 8;
++            bool any = false;
++            for (u32 k = 0; k < 8; ++k) {
++                any |= slot[k] != 0;
++            }
++            if (any) {
++                extent = i;
++                break;
++            }
++        }
++        table.extent = extent;
++    }
++    return {table.packed.data(), table.generation, table.extent};
+ }
+ 
+ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
+@@ -715,6 +820,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
+ 
+     vk::ShaderModule module;
++    static const bool dbg_capture = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
+ 
+     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
+     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
+@@ -725,6 +831,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+         module = CompileSPV(spv, instance.GetDevice());
+     }
+ 
++    if (dbg_capture) {
++        dbg_spv[reinterpret_cast<u64>(static_cast<VkShaderModule>(module))] = spv;
++    }
+     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+ 
+     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
+@@ -774,6 +883,24 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
+     if (it == program->modules.end()) {
+         auto new_info = Shader::Info(hw_stage, sw_stage, params);
+         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
++        if (std::getenv("SHADPS4_RT_DUMP_DIR")) {
++            const auto signature = [](const Shader::Info& i) {
++                std::string text = fmt::format("buffers={} images=[", i.buffers.size());
++                for (const auto& image : i.images) {
++                    text += fmt::format(" {}/{}/{}", image.NumBindings(i), image.descriptor_count,
++                                        image.descriptor_expected_type);
++                }
++                return text + fmt::format(" ] samplers={}", i.samplers.size());
++            };
++            const auto program_signature = signature(info);
++            const auto permutation_signature = signature(new_info);
++            if (program_signature != permutation_signature) {
++                LOG_WARNING(Render_Vulkan,
++                            "DBG permutation resource mismatch: shader={:#x} perm={} "
++                            "program_info: {} permutation_info: {}",
++                            params.hash, perm_idx, program_signature, permutation_signature);
++            }
++        }
+ 
+         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+         program->AddPermut(module, std::move(spec));
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 8df30c1d..944c3474 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -3,7 +3,10 @@
+ 
+ #pragma once
+ 
++#include <map>
++#include <tuple>
+ #include <variant>
++#include <vector>
+ #include <tsl/robin_map.h>
+ #include "shader_recompiler/profile.h"
+ #include "shader_recompiler/recompiler.h"
+@@ -76,6 +79,18 @@ struct DrawIndirectParams {
+ 
+ class PipelineCache {
+ public:
++    void OnSubmit() {
++        ++frame_counter;
++    }
++
++    [[nodiscard]] u64 FrameCounter() const noexcept {
++        return frame_counter;
++    }
++
++    [[nodiscard]] DescriptorHeap& GetDescHeap() noexcept {
++        return desc_heap;
++    }
++
+     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
+                            AmdGpu::Liverpool* liverpool, VideoCore::BufferCache& buffer_cache,
+                            u32 sparse_page_shift);
+@@ -108,6 +123,20 @@ public:
+ 
+ private:
+     void InitializeDescriptorReader(Shader::Info& info);
++    Shader::Info::PackedTableRef AcquirePackedTable(VAddr address, u64 size, u32 stride_dw,
++                                                    u32 offset_dw, u32 count);
++
++    struct PackedTable {
++        std::vector<u32> packed;
++        std::vector<u32> scratch;
++        u64 generation{};
++        u32 extent{};
++        u64 refreshed_frame{~0ull};
++    };
++    std::map<std::tuple<VAddr, u64, u32, u32, u32>, PackedTable> packed_tables;
++    u64 frame_counter{};
++    std::map<u64, std::vector<u32>> dbg_spv;
++    void DebugCapturePipeline(bool is_compute);
+ 
+     bool RefreshGraphicsKey();
+     bool RefreshGraphicsStages();
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_common.cpp b/src/video_core/renderer_vulkan/vk_pipeline_common.cpp
+index 197120a4..53178617 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_common.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_common.cpp
+@@ -19,8 +19,8 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
+ 
+ Pipeline::~Pipeline() = default;
+ 
+-void Pipeline::BindResources(DescriptorWrites& set_writes,
+-                             const Shader::PushData& push_data) const {
++void Pipeline::BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
++                             std::span<const vk::DescriptorSet> table_sets) const {
+     const auto cmdbuf = scheduler.CommandBuffer();
+     const auto bind_point =
+         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
+@@ -29,21 +29,21 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
+     cmdbuf.pushConstants(*pipeline_layout, stage_flags, 0u, sizeof(push_data), &push_data);
+ 
+     // Bind descriptor set.
+-    if (set_writes.empty()) {
+-        return;
+-    }
+-
+-    if (uses_push_descriptors) {
+-        cmdbuf.pushDescriptorSetKHR(bind_point, *pipeline_layout, 0, set_writes);
+-        return;
++    if (!set_writes.empty()) {
++        if (uses_push_descriptors) {
++            cmdbuf.pushDescriptorSetKHR(bind_point, *pipeline_layout, 0, set_writes);
++        } else {
++            const auto desc_set = desc_heap.Commit(*desc_layout);
++            for (auto& set_write : set_writes) {
++                set_write.dstSet = desc_set;
++            }
++            instance.GetDevice().updateDescriptorSets(set_writes, {});
++            cmdbuf.bindDescriptorSets(bind_point, *pipeline_layout, 0, desc_set, {});
++        }
+     }
+-
+-    const auto desc_set = desc_heap.Commit(*desc_layout);
+-    for (auto& set_write : set_writes) {
+-        set_write.dstSet = desc_set;
++    if (!table_sets.empty()) {
++        cmdbuf.bindDescriptorSets(bind_point, *pipeline_layout, 1, table_sets, {});
+     }
+-    instance.GetDevice().updateDescriptorSets(set_writes, {});
+-    cmdbuf.bindDescriptorSets(bind_point, *pipeline_layout, 0, desc_set, {});
+ }
+ 
+ std::string Pipeline::GetDebugString() const {
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_common.h b/src/video_core/renderer_vulkan/vk_pipeline_common.h
+index 00ca80c0..3d6aee3e 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_common.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_common.h
+@@ -58,7 +58,8 @@ public:
+     }
+ 
+     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
+-    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
++    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
++                       std::span<const vk::DescriptorSet> table_sets) const;
+ 
+ protected:
+     [[nodiscard]] std::string GetDebugString() const;
+@@ -71,6 +72,7 @@ protected:
+     vk::UniquePipelineLayout pipeline_layout;
+     vk::UniqueDescriptorSetLayout desc_layout;
+     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
++    std::vector<u32> table_counts;
+     bool uses_push_descriptors{};
+     bool is_compute;
+ };
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index f64902f0..fe059fef 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -12,8 +12,8 @@
+ 
+ namespace Serialization {
+ /* You should increment versions below once corresponding serialization scheme is changed. */
+-static constexpr u32 ShaderBinaryVersion = 14u;
+-static constexpr u32 ShaderMetaVersion = 8u;
++static constexpr u32 ShaderBinaryVersion = 25u;
++static constexpr u32 ShaderMetaVersion = 9u;
+ static constexpr u32 PipelineKeyVersion = 5u;
+ } // namespace Serialization
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
+index daec351d..011ca378 100644
+--- a/src/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -840,7 +840,12 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
+     return frame;
+ }
+ 
++void DebugCountFlip();
++
+ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
++    if (is_game_frame) {
++        DebugCountFlip();
++    }
+     // Free the frame for reuse
+     const auto free_frame = [&] {
+         if (!is_reusing_frame) {
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 087aeb7c..9d72be98 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -13,6 +13,8 @@
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
++#include <optional>
++#include "video_core/dbg_prof.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -20,6 +22,13 @@
+ #include "video_core/texture_cache/image_view.h"
+ #include "video_core/texture_cache/texture_cache.h"
+ 
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <set>
+ #include <vulkan/vulkan_format_traits.hpp>
+ 
+ namespace Vulkan {
+@@ -35,6 +44,8 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
+     return push_data;
+ }
+ 
++static std::atomic<VideoCore::TextureCache*> dbg_texture_cache_ptr{nullptr};
++
+ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
+                        AmdGpu::Liverpool* liverpool_)
+     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, page_manager{this},
+@@ -50,6 +61,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+         liverpool->BindRasterizer(this);
+     }
+     memory->SetRasterizer(this);
++    dbg_texture_cache_ptr = &texture_cache;
+ 
+     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
+         runtime.FlushBarriers();
+@@ -108,6 +120,7 @@ bool Rasterizer::FilterDraw() {
+ }
+ 
+ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
++    DbgProf::Scope prof_scope{DbgProf::PrepareRenderState};
+     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
+     const auto& key = pipeline->GetGraphicsKey();
+     const auto& regs = liverpool->regs;
+@@ -186,7 +199,77 @@ void Rasterizer::EliminateFastClear() {
+     ScopeMarkerEnd();
+ }
+ 
++namespace {
++std::atomic<u64> dbg_flip_count{0};
++std::atomic<u64> dbg_prof_flips{0};
++std::array<std::atomic<u64>, 5> dbg_rebuild_reason{};
++std::atomic<u64> dbg_draw_count{0};
++std::atomic<u64> dbg_dispatch_count{0};
++std::atomic<u64> dbg_table_draw_count{0};
++std::atomic<s64> dbg_fps_last_ns{0};
++}
++
++static void DebugFpsTick() {
++    static const bool enabled = std::getenv("SHADPS4_DBG_FPS") != nullptr;
++    if (!enabled) {
++        return;
++    }
++    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    s64 last = dbg_fps_last_ns.load();
++    if (last == 0) {
++        dbg_fps_last_ns.compare_exchange_strong(last, now);
++        return;
++    }
++    if (now - last >= 1000000000 && dbg_fps_last_ns.compare_exchange_strong(last, now)) {
++        const double seconds = double(now - last) / 1e9;
++        LOG_WARNING(Render_Vulkan,
++                    "DBG fps: flips={:.1f}/s draws={:.0f}/s dispatches={:.0f}/s table_draws={:.0f}/s",
++                    dbg_flip_count.exchange(0) / seconds, dbg_draw_count.exchange(0) / seconds,
++                    dbg_dispatch_count.exchange(0) / seconds,
++                    dbg_table_draw_count.exchange(0) / seconds);
++        if (DbgProf::Enabled()) {
++            auto& prof = DbgProf::Get();
++            const double flips = std::max(1.0, double(dbg_prof_flips.exchange(0)));
++            std::string line;
++            for (u32 c = 0; c < DbgProf::Count; ++c) {
++                const u64 ns = prof.ns[c].exchange(0);
++                const u64 calls = prof.calls[c].exchange(0);
++                if (calls == 0) {
++                    continue;
++                }
++                line += fmt::format(" {}={:.2f}ms/{:.1f}", DbgProf::Names[c], ns / 1e6 / flips,
++                                    calls / flips);
++            }
++            LOG_WARNING(Render_Vulkan,
++                        "DBG prof (ms/frame,calls/frame, frames={:.0f}):{} rebuild_reason/frame: "
++                        "new={:.1f} gen={:.1f} frame={:.1f} tex_epoch={:.1f} layout={:.1f} "
++                        "epoch_src/frame register={:.1f} unregister={:.1f} cpu_inval={:.1f} "
++                        "gpu_dirty={:.1f}",
++                        flips, line, dbg_rebuild_reason[0].exchange(0) / flips,
++                        dbg_rebuild_reason[1].exchange(0) / flips,
++                        dbg_rebuild_reason[2].exchange(0) / flips,
++                        dbg_rebuild_reason[3].exchange(0) / flips,
++                        dbg_rebuild_reason[4].exchange(0) / flips,
++                        dbg_texture_cache_ptr.load() ? dbg_texture_cache_ptr.load()->EpochSource(0) / flips : 0.0,
++                        dbg_texture_cache_ptr.load() ? dbg_texture_cache_ptr.load()->EpochSource(1) / flips : 0.0,
++                        dbg_texture_cache_ptr.load() ? dbg_texture_cache_ptr.load()->EpochSource(2) / flips : 0.0,
++                        dbg_texture_cache_ptr.load() ? dbg_texture_cache_ptr.load()->EpochSource(3) / flips : 0.0);
++        }
++    }
++}
++
++void DebugCountFlip() {
++    ++dbg_flip_count;
++    ++dbg_prof_flips;
++    DebugFpsTick();
++}
++
+ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
++    DbgProf::Scope prof_scope{DbgProf::Draw};
++    ++dbg_draw_count;
++    DebugFpsTick();
+     RENDERER_TRACE;
+ 
+     FlushPeriodically();
+@@ -197,7 +280,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+     }
+ 
+     const auto& regs = liverpool->regs;
+-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
++    const GraphicsPipeline* pipeline = [&] {
++        DbgProf::Scope prof_get{DbgProf::GetPipeline};
++        return pipeline_cache.GetGraphicsPipeline();
++    }();
+     if (!pipeline) {
+         return;
+     }
+@@ -217,7 +303,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+         runtime.FlushBarriers();
+     }
+ 
+-    pipeline->BindResources(set_writes, push_data);
++    {
++        DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
++        pipeline->BindResources(set_writes, push_data, table_sets);
++    }
+     UpdateDynamicState(pipeline, is_indexed);
+     scheduler.BeginRendering(state);
+ 
+@@ -227,6 +316,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+ 
+     const auto cmdbuf = scheduler.CommandBuffer();
+     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
++    std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DrawCall};
+ 
+     if (is_indexed) {
+         cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
+@@ -237,13 +327,17 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+     }
+     DebugState.IncDrawCall();
+ 
++    prof_call.reset();
+     ResetBindings(false);
+ }
+ 
+ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
+                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
+                               u16 instance_sgpr_offset) {
++    DbgProf::Scope prof_scope{DbgProf::Draw};
+     RENDERER_TRACE;
++    ++dbg_draw_count;
++    DebugFpsTick();
+ 
+     FlushPeriodically();
+     scheduler.PopPendingOperations();
+@@ -257,7 +351,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+         .instance_sgpr_offset = instance_sgpr_offset,
+         .is_indirect = true,
+     };
+-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
++    const GraphicsPipeline* pipeline = [&] {
++        DbgProf::Scope prof_get{DbgProf::GetPipeline};
++        return pipeline_cache.GetGraphicsPipeline(params);
++    }();
+     if (!pipeline) {
+         return;
+     }
+@@ -291,12 +388,16 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+         runtime.FlushBarriers();
+     }
+ 
+-    pipeline->BindResources(set_writes, push_data);
++    {
++        DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
++        pipeline->BindResources(set_writes, push_data, table_sets);
++    }
+     UpdateDynamicState(pipeline, is_indexed);
+     scheduler.BeginRendering(state);
+ 
+     const auto cmdbuf = scheduler.CommandBuffer();
+     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
++    std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DrawCall};
+ 
+     if (is_indexed) {
+         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
+@@ -320,17 +421,24 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+         DebugState.IncDrawCall();
+     }
+ 
++    prof_call.reset();
+     ResetBindings(false);
+ }
+ 
+ void Rasterizer::DispatchDirect() {
++    DbgProf::Scope prof_scope{DbgProf::Dispatch};
++    ++dbg_dispatch_count;
++    DebugFpsTick();
+     RENDERER_TRACE;
+ 
+     FlushPeriodically();
+     scheduler.PopPendingOperations();
+ 
+     const auto& cs_program = liverpool->GetCsRegs();
+-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
++    const ComputePipeline* pipeline = [&] {
++        DbgProf::Scope prof_get{DbgProf::GetPipeline};
++        return pipeline_cache.GetComputePipeline();
++    }();
+     if (!pipeline) {
+         return;
+     }
+@@ -349,24 +457,35 @@ void Rasterizer::DispatchDirect() {
+     }
+ 
+     scheduler.EndRendering();
+-    pipeline->BindResources(set_writes, push_data);
++    {
++        DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
++        pipeline->BindResources(set_writes, push_data, table_sets);
++    }
+ 
+     const auto cmdbuf = scheduler.CommandBuffer();
+     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
++    std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DispatchCall};
+     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+     DebugState.IncDispatch();
+ 
++    prof_call.reset();
+     ResetBindings(true);
+ }
+ 
+ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
++    DbgProf::Scope prof_scope{DbgProf::Dispatch};
++    ++dbg_dispatch_count;
++    DebugFpsTick();
+     RENDERER_TRACE;
+ 
+     FlushPeriodically();
+     scheduler.PopPendingOperations();
+ 
+     const auto& cs_program = liverpool->GetCsRegs();
+-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
++    const ComputePipeline* pipeline = [&] {
++        DbgProf::Scope prof_get{DbgProf::GetPipeline};
++        return pipeline_cache.GetComputePipeline();
++    }();
+     if (!pipeline) {
+         return;
+     }
+@@ -384,13 +503,18 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+     }
+ 
+     scheduler.EndRendering();
+-    pipeline->BindResources(set_writes, push_data);
++    {
++        DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
++        pipeline->BindResources(set_writes, push_data, table_sets);
++    }
+ 
+     const auto cmdbuf = scheduler.CommandBuffer();
+     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
++    std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DispatchCall};
+     cmdbuf.dispatchIndirect(buffer->Handle(), base);
+     DebugState.IncDispatch();
+ 
++    prof_call.reset();
+     ResetBindings(true);
+ }
+ 
+@@ -418,18 +542,183 @@ void Rasterizer::Finish() {
+     scheduler.Finish();
+ }
+ 
++struct DbgLastTable {
++    const Shader::Info* info{};
++    u32 image_index{};
++};
++static DbgLastTable dbg_last_table;
++static u64 dbg_current_tick = 0;
++static std::map<u64, u32> dbg_index_bufs;
++
+ void Rasterizer::OnSubmit() {
+     buffer_cache.TickFrame();
++    pipeline_cache.OnSubmit();
++    if (const auto dump_dir = texture_cache.DebugDumpRenderTargets(); !dump_dir.empty()) {
++        DebugDumpTables(dump_dir);
++    }
+     texture_cache.ProcessDownloadImages();
+     texture_cache.RunGarbageCollector();
+     runtime.TickFrame();
+ }
+ 
++void Rasterizer::DebugDumpTables(const std::string& dir) {
++    namespace fs = std::filesystem;
++    auto write_file = [&](const std::string& name, const void* data, u64 size) {
++        std::ofstream out{fs::path{dir} / name, std::ios::binary};
++        out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
++    };
++    std::ofstream meta{fs::path{dir} / "table_meta.txt"};
++    auto* memory = Core::Memory::Instance();
++    if (dbg_last_table.info) {
++        const auto& info = *dbg_last_table.info;
++        const auto& image = info.images[dbg_last_table.image_index];
++        const auto table = image.descriptor_table.GetSharp(info);
++        const u64 base = table.base_address;
++        const u64 size = table.GetSize();
++        const bool modified = buffer_cache.IsRegionGpuModified(base, size);
++        std::vector<u8> guest(size);
++        const bool guest_ok = memory->IsValidGpuMapping(base, size) &&
++                              (memory->CopySparseMemory(base, guest.data(), size), true);
++        std::vector<u8> readdesc(size);
++        const bool readdesc_ok =
++            info.read_descriptor_memory && info.read_descriptor_memory(base, readdesc.data(), size);
++        if (guest_ok) {
++            write_file("table_guest.bin", guest.data(), size);
++        }
++        if (readdesc_ok) {
++            write_file("table_readdesc.bin", readdesc.data(), size);
++        }
++        const u32 flat_offset = image.sharp_fetch.offsets[0];
++        const u64 flat_dwords = u64{image.descriptor_count} * 8;
++        if (flat_offset + flat_dwords <= info.flattened_ud_buf.size()) {
++            write_file("table_flat.bin", info.flattened_ud_buf.data() + flat_offset,
++                       flat_dwords * 4);
++        }
++        meta << fmt::format(
++            "table_addr={:#x} size={:#x} stride_dw={} offset_dw={} count={} shader={:#x} "
++            "gpu_modified={} guest_ok={} readdesc_ok={} flat_offset_dw={}\n",
++            base, size, image.descriptor_stride_dw, image.descriptor_offset_dw,
++            image.descriptor_count - 1, info.pgm_hash, modified, guest_ok, readdesc_ok,
++            flat_offset);
++    } else {
++        meta << "no table bound\n";
++    }
++    for (const auto& [addr, size] : dbg_index_bufs) {
++        const u64 dump_size = std::min<u64>(size, 8u << 20);
++        const u64 gpu_dump_size = std::min<u64>(size, 32u << 20);
++        const bool modified = buffer_cache.IsRegionGpuModified(addr, gpu_dump_size);
++        bool ok = memory->IsValidGpuMapping(addr, gpu_dump_size);
++        if (ok) {
++            std::vector<u8> data(gpu_dump_size);
++            memory->CopySparseMemory(addr, data.data(), gpu_dump_size);
++            write_file(fmt::format("index_buffer_{:x}_cpu.bin", addr), data.data(), gpu_dump_size);
++            buffer_cache.ReadMemory(addr, gpu_dump_size, false, false, true);
++            memory->CopySparseMemory(addr, data.data(), gpu_dump_size);
++            write_file(fmt::format("index_buffer_{:x}_gpu.bin", addr), data.data(), gpu_dump_size);
++        }
++        const bool modified_after = buffer_cache.IsRegionGpuModified(addr, gpu_dump_size);
++        meta << fmt::format("index_buffer addr={:#x} size={:#x} dumped={:#x} gpu_modified_before={} "
++                            "gpu_modified_after_readback={} ok={}\n",
++                            addr, size, gpu_dump_size, modified, modified_after, ok);
++    }
++}
++
++void Rasterizer::DebugProbeIndexBuffer(const Shader::Info& stage) {
++    static const bool enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
++    static std::set<u64> probed;
++    if (!enabled || probed.size() >= 24 || stage.dbg_index_buffers.empty() ||
++        !probed.insert(stage.pgm_hash).second) {
++        return;
++    }
++    constexpr VAddr base = 0xa019000000ull;
++    constexpr u64 size = 16u << 20;
++    auto* memory = Core::Memory::Instance();
++    const bool modified = buffer_cache.IsRegionGpuModified(base, size);
++    std::vector<u32> data(size / 4);
++    memory->CopySparseMemory(base, reinterpret_cast<u8*>(data.data()), size);
++    std::string before;
++    for (u32 slot = 0; slot < 4; ++slot) {
++        u64 nonzero = 0;
++        for (u64 i = 0; i < (1u << 20); ++i) {
++            nonzero += data[slot * (1u << 20) + i] != 0;
++        }
++        before += fmt::format(" {}", nonzero);
++    }
++    buffer_cache.ReadMemory(base, size, false, false, true);
++    memory->CopySparseMemory(base, reinterpret_cast<u8*>(data.data()), size);
++    std::string after;
++    for (u32 slot = 0; slot < 4; ++slot) {
++        u64 nonzero = 0;
++        for (u64 i = 0; i < (1u << 20); ++i) {
++            nonzero += data[slot * (1u << 20) + i] != 0;
++        }
++        after += fmt::format(" {}", nonzero);
++    }
++    LOG_WARNING(Render_Vulkan,
++                "DBG index probe at draw: shader={:#x} gpu_modified={} nonzero_per_4MB_slot "
++                "before_readback=[{} ] after_readback=[{} ]",
++                stage.pgm_hash, modified, before, after);
++}
++
+ void Rasterizer::OnFence() {
+     texture_cache.ProcessDownloadImages();
+ }
+ 
++static void DebugTableStats(const Shader::Info& stage) {
++    static const bool enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
++    if (!enabled) {
++        return;
++    }
++    static std::set<std::pair<u64, u32>> logged_buffers;
++    for (u32 b = 0; b < stage.buffers.size(); ++b) {
++        const auto sharp = stage.buffers[b].GetSharp(stage);
++        const u64 base_address = sharp.base_address;
++        const u64 size = sharp.GetSize();
++        if (base_address < 0xa019000000ull + 0x2000000ull && base_address + size > 0xa019000000ull &&
++            logged_buffers.insert({stage.pgm_hash, b}).second) {
++            LOG_WARNING(Render_Vulkan,
++                        "DBG index-range buffer: shader={:#x} stage={} binding={} base={:#x} "
++                        "size={:#x} is_written={}",
++                        stage.pgm_hash, static_cast<u32>(stage.hw_stage), b, base_address, size,
++                        stage.buffers[b].is_written);
++        }
++    }
++    for (const auto& image_desc : stage.images) {
++        if (image_desc.descriptor_count == 0) {
++            continue;
++        }
++        dbg_last_table = {&stage, static_cast<u32>(&image_desc - stage.images.data())};
++    }
++    static std::set<std::tuple<u64, u32, u64>> logged_bases;
++    static std::map<u64, u32> bases_per_shader;
++    for (u32 n = 0; n < stage.dbg_index_buffers.size(); ++n) {
++        const auto& entry = stage.dbg_index_buffers[n];
++        AmdGpu::Buffer buf{};
++        if (entry.is_binding) {
++            if (entry.binding < stage.buffers.size()) {
++                buf = stage.buffers[entry.binding].GetSharp(stage);
++            }
++        } else {
++            buf = entry.resource.GetSharp(stage);
++        }
++        const u64 base_address = buf.base_address;
++        if (base_address != 0) {
++            dbg_index_bufs[base_address] = buf.GetSize();
++        }
++        if (bases_per_shader[stage.pgm_hash] < 8 &&
++            logged_bases.insert({stage.pgm_hash, n, base_address}).second) {
++            ++bases_per_shader[stage.pgm_hash];
++            LOG_WARNING(Render_Vulkan,
++                        "DBG index buffer base: shader={:#x} n={} is_binding={} binding={} "
++                        "base={:#x} size={:#x} tick={}",
++                        stage.pgm_hash, n, entry.is_binding, entry.binding, base_address,
++                        buf.GetSize(), dbg_current_tick);
++        }
++    }
++}
++
+ bool Rasterizer::BindResources(const Pipeline* pipeline) {
++    DbgProf::Scope prof_scope{DbgProf::BindResources};
+     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+         IsComputeImageClear(pipeline)) {
+         return false;
+@@ -440,13 +729,16 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+     buffer_infos.clear();
+     image_infos.clear();
+     stage_image_writes.clear();
++    table_sets.clear();
+ 
+     size_t num_image_descriptors{};
+     for (const auto* stage : pipeline->GetStages()) {
+         if (stage) {
+             num_image_descriptors += stage->samplers.size();
+             for (const auto& image : stage->images) {
+-                num_image_descriptors += image.NumBindings(*stage);
++                if (image.descriptor_count == 0) {
++                    num_image_descriptors += image.ActiveBindings(*stage);
++                }
+             }
+         }
+     }
+@@ -463,14 +755,25 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+         if (!stage) {
+             continue;
+         }
+-        set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
++        size_t num_plain_images = 0;
++        for (const auto& image : stage->images) {
++            num_plain_images += image.descriptor_count == 0;
++        }
++        set_writes.resize(set_writes.size() + stage->buffers.size() + num_plain_images +
+                           stage->samplers.size());
+         BindBuffers(*stage, binding, push_data);
+         PrepareTextures(*stage, binding, num_images);
++        dbg_current_tick = scheduler.CurrentTick();
++        for (const auto& table_image : stage->images) {
++            if (table_image.descriptor_count != 0) {
++                ++dbg_table_draw_count;
++                break;
++            }
++        }
++        DebugTableStats(*stage);
+         uses_dma |= stage->uses_dma;
+     }
+     BindTextures(num_images);
+-
+     if (uses_dma) {
+         buffer_cache.SynchronizeDmaBuffers();
+     }
+@@ -479,6 +782,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+ }
+ 
+ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
++    DbgProf::Scope prof_scope{DbgProf::VertexIndexBind};
+     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+     const auto& regs = liverpool->regs;
+     VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
+@@ -582,6 +886,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+ }
+ 
+ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
++    DbgProf::Scope prof_scope{DbgProf::VertexIndexBind};
+     const auto& regs = liverpool->regs;
+ 
+     // Figure out index type and size.
+@@ -624,6 +929,7 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+ }
+ 
+ void Rasterizer::ResetBindings(bool is_compute) {
++    DbgProf::Scope prof_scope{DbgProf::ResetBindings};
+     for (auto& image_id : bound_images) {
+         auto& image = texture_cache.GetImage(image_id);
+         if (image.binding.is_target || image.binding.is_storage) {
+@@ -800,6 +1106,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+ 
+ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
+                              Shader::PushData& push_data) {
++    DbgProf::Scope prof_scope{DbgProf::BindBuffers};
+     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+     const u64 alignment = instance.StorageMinAlignment();
+     for (const auto& desc : stage.buffers) {
+@@ -815,7 +1122,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+                 bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(), src_access);
+             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
+                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
+-                const u32 ubo_size = stage.flattened_ud_buf.size() * sizeof(u32);
++                const u32 ubo_size =
++                    std::max(1u, std::min<u32>(stage.DeviceFlatDwords(), stage.flattened_ud_buf.size())) *
++                    sizeof(u32);
++                DbgProf::Scope prof_flat{DbgProf::FlatbufCopy};
+                 const u64 offset =
+                     vk_buffer.Copy(stage.flattened_ud_buf.data(), ubo_size, alignment);
+                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
+@@ -857,8 +1167,17 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+             }
+         } else {
+             const auto vsharp = desc.GetSharp(stage);
+-            const u64 size =
++            std::optional<DbgProf::Scope> prof_mapped{std::in_place, DbgProf::MappedCalc};
++            const u64 clamped_size =
+                 vsharp.base_address != 0 ? MappedSize(vsharp.base_address, vsharp.GetSize()) : 0;
++            const u64 extent_size =
++                vsharp.base_address != 0 ? MappedExtent(vsharp.base_address, vsharp.GetSize()) : 0;
++            prof_mapped.reset();
++            if (vsharp.base_address != 0) {
++                DebugLogMappedClamp(stage, vsharp.base_address, vsharp.GetSize(), clamped_size,
++                                    extent_size);
++            }
++            const u64 size = desc.is_written ? clamped_size : extent_size;
+             if (size == 0) {
+                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+             } else {
+@@ -886,8 +1205,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+                 bound_buffers.emplace_back(buffer, offset, size, src_access);
+                 if (desc.is_written) {
+                     // Raw storage-buffer writes can also make an aliased cached image stale.
++                    DbgProf::Scope prof_inv{DbgProf::InvalidateFromGpu};
+                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+                 }
++                DbgProf::Scope prof_acc{DbgProf::BufAccessed};
+                 needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+             }
+         }
+@@ -903,98 +1224,119 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+     }
+ }
+ 
++void Rasterizer::ResolveImageBinding(const Shader::Info& stage,
++                                     const Shader::ImageResource& image_desc, u32 image_idx,
++                                     u32 i, const AmdGpu::Image& representative,
++                                     ImageBinding& out) {
++    const u32 num_bindings = image_desc.NumBindings(stage);
++    const auto tsharp = image_desc.GetSharp(stage, image_desc.descriptor_count != 0 ? i : 0);
++    const auto data_fmt = tsharp.GetDataFmt();
++    const auto num_fmt = tsharp.GetNumberFmt();
++    if (image_desc.descriptor_count != 0 && tsharp) {
++        if (tsharp.GetViewType(image_desc.is_array) !=
++                representative.GetViewType(image_desc.is_array) ||
++            AmdGpu::IsInteger(num_fmt) != AmdGpu::IsInteger(representative.GetNumberFmt()) ||
++            tsharp.GetNumberConversion() != representative.GetNumberConversion()) {
++            static std::set<std::pair<u64, u32>> reported;
++            if (reported.insert({stage.pgm_hash, image_idx}).second) {
++                LOG_WARNING(Render_Vulkan,
++                            "Incompatible image descriptor array element {} in shader {:#x} "
++                            "resource {}, further mismatches are not reported",
++                            i, stage.pgm_hash, image_idx);
++            }
++            out.image_id = {};
++            return;
++        }
++    }
++    if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
++        out.image_id = {};
++        return;
++    }
++
++    if (!memory->IsValidGpuMapping(tsharp.Address(), 0) || !magic_enum::enum_contains(data_fmt) ||
++        !magic_enum::enum_contains(num_fmt)) {
++        LOG_WARNING(Render_Vulkan,
++                    "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
++                    "data_format={}, num_format={}",
++                    tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
++                    static_cast<u32>(num_fmt));
++        out.image_id = {};
++        return;
++    }
++
++    const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
++    auto& [image_id, desc] = out;
++    std::construct_at(&desc, tsharp, image_desc);
++
++    if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
++        ASSERT(num_bindings == 1);
++        desc.view_info.range.base.level += image_desc.constant_mip_index;
++        desc.view_info.range.extent.levels = 1;
++    } else if (mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
++        desc.view_info.range.base.level += i;
++        desc.view_info.range.extent.levels = 1;
++    }
++
++    image_id = texture_cache.FindImage(desc);
++    auto* image = &texture_cache.GetImage(image_id);
++    if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
++        // If this image has an associated depth image, it's a stencil attachment.
++        // Redirect the access to the actual depth-stencil buffer.
++        image_id = depth_image_id;
++        image = &texture_cache.GetImage(image_id);
++    }
++    if (desc.IsSubrectTexture(image->info)) {
++        return;
++    }
++    if (image->binding.is_bound) {
++        // The image is already bound. In case if it is about to be used as storage we
++        // need to force general layout on it.
++        image->binding.force_general |= image_desc.is_written;
++    }
++    image->binding.is_bound = 1u;
++}
++
+ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
+                                  u32& num_images) {
++    DbgProf::Scope prof_scope{DbgProf::PrepareTextures};
++    u32 num_plain_images = 0;
++    for (const auto& image : stage.images) {
++        num_plain_images += image.descriptor_count == 0;
++    }
+     auto& stage_writes = stage_image_writes.emplace_back(StageImageWrites{
+         .first_image_binding = num_images,
+         .first_set_write = set_write_index,
+-        .num_set_writes = static_cast<u32>(stage.images.size()),
++        .num_set_writes = num_plain_images,
+     });
+     set_write_index += stage_writes.num_set_writes;
++    u32 write_slot = 0;
+ 
+     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
+-    const auto write_image_descriptor = [&](u32 image_idx, u32 array_size, bool is_storage) {
+-        auto& set_write = set_writes[stage_writes.first_set_write + image_idx];
++    const auto write_image_descriptor = [&](u32 array_size, u32 span, bool is_storage) {
++        auto& set_write = set_writes[stage_writes.first_set_write + write_slot++];
+         set_write.dstSet = VK_NULL_HANDLE;
+         set_write.dstBinding = binding.unified;
+         set_write.dstArrayElement = 0;
+         set_write.descriptorCount = array_size;
+         set_write.descriptorType =
+             is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
+-        binding.unified += array_size;
++        binding.unified += span;
+     };
+ 
+     for (u32 image_idx = 0; image_idx < stage.images.size(); ++image_idx) {
+         const auto& image_desc = stage.images[image_idx];
++        if (image_desc.descriptor_count != 0) {
++            table_sets.push_back(AcquireTableSet(stage, image_desc));
++            continue;
++        }
+         const u32 num_bindings = image_desc.NumBindings(stage);
+-        for (u32 i = 0; i < num_bindings; ++i) {
+-            const auto tsharp =
+-                image_desc.GetSharp(stage, image_desc.descriptor_count != 0 ? i : 0);
+-            const auto data_fmt = tsharp.GetDataFmt();
+-            const auto num_fmt = tsharp.GetNumberFmt();
+-            if (image_desc.descriptor_count != 0 && tsharp) {
+-                const auto representative = image_desc.GetSharp(stage);
+-                if (tsharp.GetViewType(image_desc.is_array) !=
+-                        representative.GetViewType(image_desc.is_array) ||
+-                    AmdGpu::IsInteger(num_fmt) !=
+-                        AmdGpu::IsInteger(representative.GetNumberFmt()) ||
+-                    tsharp.GetNumberConversion() != representative.GetNumberConversion()) {
+-                    LOG_WARNING(Render_Vulkan,
+-                                "Incompatible image descriptor array element {} in shader {:#x}", i,
+-                                stage.pgm_hash);
+-                    image_bindings[num_images++].image_id = {};
+-                    continue;
+-                }
+-            }
+-            if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
+-                image_bindings[num_images++].image_id = {};
+-                continue;
+-            }
+-
+-            if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
+-                !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt)) {
+-                LOG_WARNING(Render_Vulkan,
+-                            "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
+-                            "data_format={}, num_format={}",
+-                            tsharp.Address(), tsharp.pitch, tsharp.width,
+-                            static_cast<u32>(data_fmt), static_cast<u32>(num_fmt));
+-                image_bindings[num_images++].image_id = {};
+-                continue;
+-            }
+-
+-            const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
+-            auto& [image_id, desc] = image_bindings[num_images++];
+-            std::construct_at(&desc, tsharp, image_desc);
+-
+-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
+-                ASSERT(num_bindings == 1);
+-                desc.view_info.range.base.level += image_desc.constant_mip_index;
+-                desc.view_info.range.extent.levels = 1;
+-            } else if (mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
+-                desc.view_info.range.base.level += i;
+-                desc.view_info.range.extent.levels = 1;
+-            }
+-
+-            image_id = texture_cache.FindImage(desc);
+-            auto* image = &texture_cache.GetImage(image_id);
+-            if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
+-                // If this image has an associated depth image, it's a stencil attachment.
+-                // Redirect the access to the actual depth-stencil buffer.
+-                image_id = depth_image_id;
+-                image = &texture_cache.GetImage(image_id);
+-            }
+-            if (desc.IsSubrectTexture(image->info)) {
+-                continue;
+-            }
+-            if (image->binding.is_bound) {
+-                // The image is already bound. In case if it is about to be used as storage we
+-                // need to force general layout on it.
+-                image->binding.force_general |= image_desc.is_written;
+-            }
+-            image->binding.is_bound = 1u;
++        const u32 active_bindings = image_desc.ActiveBindings(stage);
++        for (u32 i = 0; i < active_bindings; ++i) {
++            ResolveImageBinding(stage, image_desc, image_idx, i, AmdGpu::Image{},
++                                image_bindings[num_images++]);
+         }
+ 
+-        write_image_descriptor(image_idx, num_bindings, image_desc.is_written);
++        write_image_descriptor(active_bindings, num_bindings, image_desc.is_written);
+     }
+ 
+     for (const auto& sampler : stage.samplers) {
+@@ -1024,11 +1366,187 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
+     }
+ }
+ 
+-void Rasterizer::BindTextures(u32 num_images) {
+-    const u32 first_image_info = image_infos.size();
++vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
++                                              const Shader::ImageResource& image_desc) {
++    const u64 prof_start = DbgProf::Enabled() ? DbgProf::Now() : 0;
++    const auto prof_done = [&](DbgProf::Cat cat) {
++        if (prof_start) {
++            DbgProf::Get().ns[cat].fetch_add(DbgProf::Now() - prof_start,
++                                             std::memory_order_relaxed);
++            DbgProf::Get().calls[cat].fetch_add(1, std::memory_order_relaxed);
++        }
++    };
++    auto& heap = pipeline_cache.GetDescHeap();
++    while (!pending_table_frees.empty() && scheduler.IsFree(pending_table_frees.front().tick)) {
++        heap.FreeTableSet(pending_table_frees.front().count, pending_table_frees.front().set);
++        pending_table_frees.pop_front();
++    }
++    while (!pending_table_buffers.empty() &&
++           scheduler.IsFree(pending_table_buffers.front().tick)) {
++        pending_table_buffers.pop_front();
++    }
++
++    const auto table = image_desc.descriptor_table.GetSharp(stage);
++    const u32 count = image_desc.descriptor_count;
++    const u64 size = std::min<u64>(table.GetSize(), u64{count - 1} * image_desc.descriptor_stride_dw * 4);
++    const u32 flags = u32{image_desc.is_array} | (u32{image_desc.is_depth} << 1) |
++                      (u32{image_desc.is_r128} << 2) | (u32{image_desc.is_written} << 3) |
++                      (static_cast<u32>(image_desc.mip_fallback_mode) << 4);
++    const TableKey key{static_cast<u64>(table.base_address),
++                       size,
++                       image_desc.descriptor_stride_dw,
++                       image_desc.descriptor_offset_dw,
++                       count,
++                       image_desc.descriptor_expected_type,
++                       flags,
++                       static_cast<u32>(image_desc.post_op),
++                       image_desc.post_op_dw1_mask};
++    auto& resolved = resolved_tables[key];
++    const u64 generation = stage.TableGeneration(image_desc);
++    const u64 frame = pipeline_cache.FrameCounter();
++    const auto refresh_dirty = [&]() {
++        const u64 position = texture_cache.GpuDirtyPosition();
++        if (resolved.dirty_position == position) {
++            return true;
++        }
++        if (resolved.dirty_position < texture_cache.GpuDirtyBase()) {
++            return false;
++        }
++        for (u64 at = resolved.dirty_position; at < position; ++at) {
++            const auto image_id = texture_cache.GpuDirtyAt(at);
++            if (!resolved.image_set.contains(image_id)) {
++                continue;
++            }
++            auto& image = texture_cache.GetImage(image_id);
++            if (!image.IsRegistered()) {
++                return false;
++            }
++            const u64 saved_layout_epoch = VideoCore::Image::table_epoch;
++            texture_cache.UpdateImage(image_id);
++            const auto layout = image.info.props.is_depth
++                                    ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
++                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
++            needs_barrier |= runtime.Transit(&image, layout, vk::PipelineStageFlagBits2::eAllCommands,
++                                             vk::AccessFlagBits2::eShaderRead);
++            VideoCore::Image::table_epoch = saved_layout_epoch;
++        }
++        resolved.dirty_position = position;
++        return true;
++    };
++    if (resolved.set && generation != ~0ull && resolved.generation == generation &&
++        resolved.texture_epoch == texture_cache.Epoch() &&
++        resolved.layout_epoch == VideoCore::Image::table_epoch && refresh_dirty()) {
++        if (resolved.frame != frame) {
++            DbgProf::Scope prof_touch{DbgProf::TableTouch};
++            for (const auto image_id : resolved.images) {
++                texture_cache.TouchImageId(image_id);
++            }
++            resolved.frame = frame;
++        }
++        prof_done(DbgProf::TableHit);
++        return resolved.set;
++    }
++
++    if (DbgProf::Enabled()) {
++        const u32 reason = !resolved.set ? 0
++                           : generation == ~0ull || resolved.generation != generation ? 1
++                           : false                                                     ? 2
++                           : resolved.texture_epoch != texture_cache.Epoch()           ? 3
++                                                                                       : 4;
++        ++dbg_rebuild_reason[reason];
++    }
++    const u64 dirty_position_at_start = texture_cache.GpuDirtyPosition();
++    const u32 extent = stage.TableExtent(image_desc);
++    const u32 image_idx = static_cast<u32>(&image_desc - stage.images.data());
++    const AmdGpu::Image representative = image_desc.GetSharp(stage);
++    table_entries.resize(extent);
++    for (u32 i = 0; i < extent; ++i) {
++        ResolveImageBinding(stage, image_desc, image_idx, i, representative, table_entries[i]);
++    }
++    RefreshBoundImages(table_entries);
++    table_infos.clear();
++    table_infos.reserve(count);
++    u32 resolved_images = 0;
++    for (auto& entry : table_entries) {
++        resolved_images += entry.image_id ? 1 : 0;
++        table_infos.push_back(MakeImageInfo(entry, true));
++    }
++    table_infos.resize(count, vk::DescriptorImageInfo{VK_NULL_HANDLE, VK_NULL_HANDLE,
++                                                      vk::ImageLayout::eGeneral});
++
++    if (!resolved.data || generation == ~0ull || resolved.data_generation != generation) {
++        const u64 bytes = u64{count} * 8 * sizeof(u32);
++        auto fresh = std::make_unique<VideoCore::Buffer>(
++            instance, 0, bytes, VideoCore::MemoryType::Stream, "TableRecords");
++        ASSERT_MSG(fresh->mapped_data.size() >= bytes, "Table record buffer is not host mapped");
++        const u32 first = image_desc.sharp_fetch.offsets[0];
++        ASSERT(stage.flattened_ud_buf.size() >= first + count * 8u);
++        std::memcpy(fresh->mapped_data.data(), stage.flattened_ud_buf.data() + first, bytes);
++        if (!fresh->is_coherent) {
++            fresh->Flush(0, bytes);
++        }
++        if (resolved.data) {
++            pending_table_buffers.push_back({scheduler.CurrentTick(), std::move(resolved.data)});
++        }
++        resolved.data = std::move(fresh);
++        resolved.data_generation = generation;
++    }
++
++    const vk::DescriptorSet set = heap.AllocateTableSet(count);
++    const vk::DescriptorBufferInfo record_info{resolved.data->Handle(), 0,
++                                               u64{count} * 8 * sizeof(u32)};
++    const std::array<vk::WriteDescriptorSet, 2> writes = {{
++        {
++            .dstSet = set,
++            .dstBinding = 0,
++            .dstArrayElement = 0,
++            .descriptorCount = count,
++            .descriptorType = vk::DescriptorType::eSampledImage,
++            .pImageInfo = table_infos.data(),
++        },
++        {
++            .dstSet = set,
++            .dstBinding = 1,
++            .dstArrayElement = 0,
++            .descriptorCount = 1,
++            .descriptorType = vk::DescriptorType::eStorageBuffer,
++            .pBufferInfo = &record_info,
++        },
++    }};
++    instance.GetDevice().updateDescriptorSets(writes, {});
++    if (resolved.set) {
++        pending_table_frees.push_back({scheduler.CurrentTick(), resolved.count, resolved.set});
++    }
++    resolved.set = set;
++    resolved.count = count;
++    resolved.generation = generation;
++    resolved.frame = frame;
++    resolved.texture_epoch = texture_cache.Epoch();
++    resolved.layout_epoch = VideoCore::Image::table_epoch;
++    resolved.images.clear();
++    resolved.image_set.clear();
++    resolved.dirty_position = dirty_position_at_start;
++    for (const auto& entry : table_entries) {
++        if (entry.image_id) {
++            resolved.images.push_back(entry.image_id);
++            resolved.image_set.insert(entry.image_id);
++        }
++    }
+ 
+-    for (u32 i = 0; i < num_images; ++i) {
+-        auto& [image_id, desc] = image_bindings[i];
++    prof_done(DbgProf::TableRebuild);
++    static const bool debug_enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
++    if (debug_enabled && (dbg_table_resolves++ % 64) == 0) {
++        LOG_WARNING(Render_Vulkan,
++                    "DBG table resolve: shader={:#x} table={:#x} count={} extent={} resolved={} "
++                    "generation={} resolves={}",
++                    stage.pgm_hash, static_cast<u64>(table.base_address), count, extent,
++                    resolved_images, generation, dbg_table_resolves);
++    }
++    return set;
++}
++
++void Rasterizer::RefreshBoundImages(std::span<ImageBinding> bindings) {
++    for (auto& [image_id, desc] : bindings) {
+         if (!image_id) {
+             continue;
+         }
+@@ -1039,8 +1557,7 @@ void Rasterizer::BindTextures(u32 num_images) {
+         }
+     }
+ 
+-    for (u32 i = 0; i < num_images; ++i) {
+-        auto& [image_id, desc] = image_bindings[i];
++    for (auto& [image_id, desc] : bindings) {
+         if (!image_id) {
+             continue;
+         }
+@@ -1050,69 +1567,76 @@ void Rasterizer::BindTextures(u32 num_images) {
+             runtime.RefreshSubrect(image, desc.info);
+         }
+     }
++}
+ 
+-    for (u32 i = 0; i < num_images; ++i) {
+-        auto& [image_id, desc] = image_bindings[i];
+-        bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+-        if (!image_id) {
+-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
++vk::DescriptorImageInfo Rasterizer::MakeImageInfo(ImageBinding& image_binding, bool table_image) {
++    auto& [image_id, desc] = image_binding;
++    const bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
++    if (!image_id) {
++        return {VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral};
++    }
++    bound_images.emplace_back(image_id);
++
++    auto& image = texture_cache.GetImage(image_id);
++    DEBUG_ASSERT(image.IsRegistered());
++    image.table_bound |= table_image;
++
++    if (desc.IsSubrectTexture(image.info)) {
++        auto& backing = image.FindBacking({desc.info.size.width, desc.info.size.height, 1},
++                                          desc.info.num_samples);
++        ASSERT(backing.subrect_valid);
++        auto& view = image.FindView(desc.view_info, backing);
++        needs_barrier |= runtime.Transit(
++            &image, &backing, vk::ImageLayout::eShaderReadOnlyOptimal,
++            vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead);
++        return {VK_NULL_HANDLE, *view.image_view, vk::ImageLayout::eShaderReadOnlyOptimal};
++    }
++    auto& image_view = texture_cache.FindTexture(image_id, desc);
++    image.binding.is_storage |= is_storage;
++    const auto binding = image.binding;
++
++    // The image is either bound as storage in a separate descriptor or bound as render
++    // target in feedback loop. Depth images are excluded because they can't be bound as
++    // storage and feedback loop doesn't make sense for them
++    if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
++        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
++            needs_barrier |= runtime.Transit(
++                &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
++                vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
+         } else {
+-            bound_images.emplace_back(image_id);
++            needs_barrier |= runtime.Transit(
++                &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
++                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
++                desc.view_info.range);
++        }
++    } else {
++        if (is_storage) {
++            needs_barrier |= runtime.Transit(
++                &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
++                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
++                desc.view_info.range);
++        } else {
++            const auto new_layout = image.info.props.is_depth
++                                        ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
++                                        : vk::ImageLayout::eShaderReadOnlyOptimal;
++            needs_barrier |=
++                runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
++                                vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
++        }
++    }
++    image.usage.storage |= is_storage;
++    image.usage.texture |= !is_storage;
+ 
+-            auto& image = texture_cache.GetImage(image_id);
+-            DEBUG_ASSERT(image.IsRegistered());
+-
+-            if (desc.IsSubrectTexture(image.info)) {
+-                auto& backing = image.FindBacking({desc.info.size.width, desc.info.size.height, 1},
+-                                                  desc.info.num_samples);
+-                ASSERT(backing.subrect_valid);
+-                auto& view = image.FindView(desc.view_info, backing);
+-                needs_barrier |= runtime.Transit(
+-                    &image, &backing, vk::ImageLayout::eShaderReadOnlyOptimal,
+-                    vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead);
+-                image_infos.emplace_back(VK_NULL_HANDLE, *view.image_view,
+-                                         vk::ImageLayout::eShaderReadOnlyOptimal);
+-                continue;
+-            }
+-            auto& image_view = texture_cache.FindTexture(image_id, desc);
+-            image.binding.is_storage |= is_storage;
+-            const auto binding = image.binding;
+-
+-            // The image is either bound as storage in a separate descriptor or bound as render
+-            // target in feedback loop. Depth images are excluded because they can't be bound as
+-            // storage and feedback loop doesn't make sense for them
+-            if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
+-                if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
+-                    needs_barrier |= runtime.Transit(
+-                        &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+-                        vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
+-                } else {
+-                    needs_barrier |= runtime.Transit(
+-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+-                        desc.view_info.range);
+-                }
+-            } else {
+-                if (is_storage) {
+-                    needs_barrier |= runtime.Transit(
+-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+-                        desc.view_info.range);
+-                } else {
+-                    const auto new_layout = image.info.props.is_depth
+-                                                ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+-                                                : vk::ImageLayout::eShaderReadOnlyOptimal;
+-                    needs_barrier |= runtime.Transit(
+-                        &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
+-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+-                }
+-            }
+-            image.usage.storage |= is_storage;
+-            image.usage.texture |= !is_storage;
++    return {VK_NULL_HANDLE, *image_view.image_view, image.backing->state.layout};
++}
+ 
+-            image_infos.emplace_back(VK_NULL_HANDLE, *image_view.image_view,
+-                                     image.backing->state.layout);
+-        }
++void Rasterizer::BindTextures(u32 num_images) {
++    DbgProf::Scope prof_scope{DbgProf::BindTextures};
++    const u32 first_image_info = image_infos.size();
++
++    RefreshBoundImages(std::span{image_bindings.data(), num_images});
++    for (u32 i = 0; i < num_images; ++i) {
++        image_infos.push_back(MakeImageInfo(image_bindings[i], false));
+     }
+ 
+     for (const auto& stage_writes : stage_image_writes) {
+@@ -1126,6 +1650,7 @@ void Rasterizer::BindTextures(u32 num_images) {
+ }
+ 
+ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
++    DbgProf::Scope prof_scope{DbgProf::BeginRendering};
+     attachment_feedback_loop = false;
+     const auto& regs = liverpool->regs;
+     const auto& key = pipeline->GetGraphicsKey();
+@@ -1316,7 +1841,28 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+     ScopeMarkerEnd();
+ }
+ 
++static void DebugIndexRangeWrite(const char* kind, VAddr dst, VAddr src, u32 num_bytes,
++                                 const char* path) {
++    static const bool enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
++    if (!enabled || dst >= 0xa019000000ull + 0x2000000ull || dst + num_bytes <= 0xa019000000ull) {
++        return;
++    }
++    static std::map<std::string, u64> counts;
++    const u64 count = counts[std::string{kind} + "/" + path]++;
++    if (count == 0 || count % 2000 == 0) {
++        LOG_WARNING(Render_Vulkan,
++                    "DBG index-range write: kind={} path={} dst={:#x} src={:#x} size={:#x} "
++                    "occurrence={}",
++                    kind, path, dst, src, num_bytes, count);
++    }
++}
++
+ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
++    if (!is_gds) {
++        DebugIndexRangeWrite("fill", address, value, num_bytes,
++                             buffer_cache.IsRegionGpuModified(address, num_bytes) ? "gpu"
++                                                                                   : "host");
++    }
+     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
+                "FillBuffer address and size must be a multiple of 4 bytes");
+     if (!is_gds) {
+@@ -1338,6 +1884,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+ }
+ 
+ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
++    if (!dst_gds) {
++        const bool host_copy = !buffer_cache.IsRegionGpuModified(dst, num_bytes) && !src_gds &&
++                               !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
++                               !texture_cache.FindImageFromRange(src, num_bytes);
++        DebugIndexRangeWrite("copy", dst, src, num_bytes, host_copy ? "host" : "gpu");
++    }
+     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
+         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
+             !texture_cache.FindImageFromRange(src, num_bytes)) {
+@@ -1393,6 +1945,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
+         // Not GPU mapped memory, can skip invalidation logic entirely.
+         return false;
+     }
++    DbgProf::Scope prof_read{DbgProf::ReadGuestFault};
+     buffer_cache.ReadMemory(addr, size, false, false, assume_locks);
+     return true;
+ }
+@@ -1421,6 +1974,47 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
+     return std::min<u64>(size, it->upper() - addr);
+ }
+ 
++u64 Rasterizer::MappedExtent(VAddr addr, u64 size) {
++    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
++    const auto it = mapped_ranges.find(addr);
++    if (it == mapped_ranges.end()) {
++        return 0;
++    }
++    const VAddr end = addr + size;
++    auto last = it;
++    for (auto next = std::next(it); next != mapped_ranges.end() && next->lower() < end; ++next) {
++        last = next;
++    }
++    return std::min<u64>(size, last->upper() - addr);
++}
++
++void Rasterizer::DebugLogMappedClamp(const Shader::Info& stage, VAddr base, u64 vsharp_size,
++                                     u64 clamped, u64 extent) {
++    static const bool enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
++    static std::set<std::pair<u64, u64>> logged;
++    if (!enabled || !logged.insert({stage.pgm_hash, base}).second) {
++        return;
++    }
++    const bool is_index_buffer = base == 0xa019000000ull;
++    if (!is_index_buffer && (extent <= clamped || extent - clamped <= 4096)) {
++        return;
++    }
++    u32 islands = 0;
++    std::string layout;
++    ForEachMappedRangeInRange(base, vsharp_size, [&](const auto& range) {
++        if (islands < 24) {
++            layout += fmt::format(" [{:#x}+{:#x}]", u64{range.lower()},
++                                  u64{range.upper() - range.lower()});
++        }
++        ++islands;
++    });
++    LOG_WARNING(Render_Vulkan,
++                "DBG mapped clamp: shader={:#x} stage={} base={:#x} vsharp_size={:#x} "
++                "clamped={:#x} extent={:#x} islands_in_range={} layout:{}",
++                stage.pgm_hash, static_cast<u32>(stage.hw_stage), base, vsharp_size, clamped,
++                extent, islands, layout);
++}
++
+ void Rasterizer::MapMemory(VAddr addr, u64 size) {
+     {
+         std::scoped_lock lock{mapped_ranges_mutex};
+@@ -1430,6 +2024,7 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
+ 
+ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+     page_manager.OnGpuMap(addr, size);
++    buffer_cache.InvalidateMemory(addr, size);
+ }
+ 
+ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+@@ -1442,6 +2037,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+ }
+ 
+ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
++    DbgProf::Scope prof_scope{DbgProf::DynamicState};
+     UpdateViewportScissorState();
+     UpdateDepthStencilState();
+     UpdatePrimitiveState(is_indexed);
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 520b37f5..7d9debd1 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -3,6 +3,9 @@
+ 
+ #pragma once
+ 
++#include <deque>
++#include <map>
++#include <tuple>
+ #include "common/recursive_lock.h"
+ #include "common/sx_lock.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+@@ -76,6 +79,9 @@ public:
+     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
+     bool IsMapped(VAddr addr, u64 size);
+     u64 MappedSize(VAddr addr, u64 size);
++    u64 MappedExtent(VAddr addr, u64 size);
++    void DebugLogMappedClamp(const Shader::Info& stage, VAddr base, u64 vsharp_size,
++                             u64 clamped, u64 extent);
+     void MapMemory(VAddr addr, u64 size);
+     void RegisterMemory(VAddr addr, u64 size);
+     void UnmapMemory(VAddr addr, u64 size);
+@@ -83,6 +89,8 @@ public:
+     u64 Flush();
+     void Finish();
+     void OnSubmit();
++    void DebugDumpTables(const std::string& dir);
++    void DebugProbeIndexBuffer(const Shader::Info& stage);
+     void OnFence();
+ 
+     PipelineCache& GetPipelineCache() {
+@@ -164,6 +172,14 @@ private:
+     };
+     std::vector<ImageBinding> image_bindings;
+ 
++    void ResolveImageBinding(const Shader::Info& stage, const Shader::ImageResource& image_desc,
++                             u32 image_idx, u32 i, const AmdGpu::Image& representative,
++                             ImageBinding& out);
++    void RefreshBoundImages(std::span<ImageBinding> bindings);
++    vk::DescriptorImageInfo MakeImageInfo(ImageBinding& binding, bool table_image);
++    vk::DescriptorSet AcquireTableSet(const Shader::Info& stage,
++                                      const Shader::ImageResource& image_desc);
++
+     struct StageImageWrites {
+         u32 first_image_binding;
+         u32 first_set_write;
+@@ -175,6 +191,36 @@ private:
+     ImageBinding db_desc;
+ 
+     std::vector<vk::DescriptorImageInfo> image_infos;
++    using TableKey = std::tuple<u64, u64, u32, u32, u32, u32, u32, u32, u32>;
++    struct ResolvedTable {
++        vk::DescriptorSet set{};
++        u32 count{};
++        u64 generation{~0ull};
++        u64 frame{~0ull};
++        u64 texture_epoch{~0ull};
++        u64 layout_epoch{~0ull};
++        std::vector<VideoCore::ImageId> images;
++        absl::flat_hash_set<VideoCore::ImageId> image_set;
++        u64 dirty_position{};
++        std::unique_ptr<VideoCore::Buffer> data;
++        u64 data_generation{~0ull};
++    };
++    struct PendingTableFree {
++        u64 tick;
++        u32 count;
++        vk::DescriptorSet set;
++    };
++    std::map<TableKey, ResolvedTable> resolved_tables;
++    std::deque<PendingTableFree> pending_table_frees;
++    struct PendingTableBuffer {
++        u64 tick;
++        std::unique_ptr<VideoCore::Buffer> buffer;
++    };
++    std::deque<PendingTableBuffer> pending_table_buffers;
++    std::vector<ImageBinding> table_entries;
++    std::vector<vk::DescriptorImageInfo> table_infos;
++    boost::container::small_vector<vk::DescriptorSet, 4> table_sets;
++    u64 dbg_table_resolves{};
+     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
+ 
+     struct BoundBuffer {
+diff --git a/src/video_core/renderer_vulkan/vk_resource_pool.cpp b/src/video_core/renderer_vulkan/vk_resource_pool.cpp
+index 157d2824..5c2dc638 100644
+--- a/src/video_core/renderer_vulkan/vk_resource_pool.cpp
++++ b/src/video_core/renderer_vulkan/vk_resource_pool.cpp
+@@ -110,7 +110,89 @@ DescriptorHeap::DescriptorHeap(const Instance& instance, Semaphore* work_semapho
+     CreateDescriptorPool();
+ }
+ 
++vk::DescriptorSetLayout DescriptorHeap::GetTableLayout(u32 count) {
++    auto it = table_layouts.find(count);
++    if (it != table_layouts.end()) {
++        return *it->second;
++    }
++    const std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {{
++        {
++            .binding = 0,
++            .descriptorType = vk::DescriptorType::eSampledImage,
++            .descriptorCount = count,
++            .stageFlags = vk::ShaderStageFlagBits::eAll,
++        },
++        {
++            .binding = 1,
++            .descriptorType = vk::DescriptorType::eStorageBuffer,
++            .descriptorCount = 1,
++            .stageFlags = vk::ShaderStageFlagBits::eAll,
++        },
++    }};
++    const vk::DescriptorSetLayoutCreateInfo layout_ci = {
++        .bindingCount = static_cast<u32>(bindings.size()),
++        .pBindings = bindings.data(),
++    };
++    auto [result, layout] = device.createDescriptorSetLayoutUnique(layout_ci);
++    ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create table descriptor set layout: {}",
++               vk::to_string(result));
++    return *table_layouts.emplace(count, std::move(layout)).first->second;
++}
++
++vk::DescriptorSet DescriptorHeap::AllocateTableSet(u32 count) {
++    const vk::DescriptorSetLayout layout = GetTableLayout(count);
++    auto& pools = table_pools[count].pools;
++    const auto try_pool = [&](vk::DescriptorPool pool, vk::DescriptorSet& set) {
++        const vk::DescriptorSetAllocateInfo alloc_info = {
++            .descriptorPool = pool,
++            .descriptorSetCount = 1,
++            .pSetLayouts = &layout,
++        };
++        if (device.allocateDescriptorSets(&alloc_info, &set) == vk::Result::eSuccess) {
++            table_set_pool[std::bit_cast<u64>(set)] = pool;
++            return true;
++        }
++        return false;
++    };
++    vk::DescriptorSet set{};
++    for (auto it = pools.rbegin(); it != pools.rend(); ++it) {
++        if (try_pool(*it, set)) {
++            return set;
++        }
++    }
++    const std::array<vk::DescriptorPoolSize, 2> pool_sizes = {{
++        {.type = vk::DescriptorType::eSampledImage, .descriptorCount = count * 8},
++        {.type = vk::DescriptorType::eStorageBuffer, .descriptorCount = 8},
++    }};
++    const vk::DescriptorPoolCreateInfo pool_ci = {
++        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
++        .maxSets = 8,
++        .poolSizeCount = static_cast<u32>(pool_sizes.size()),
++        .pPoolSizes = pool_sizes.data(),
++    };
++    auto [pool_result, pool] = device.createDescriptorPool(pool_ci);
++    ASSERT_MSG(pool_result == vk::Result::eSuccess, "Failed to create table pool: {}",
++               vk::to_string(pool_result));
++    pools.push_back(pool);
++    ASSERT_MSG(try_pool(pool, set), "Failed to allocate table descriptor set");
++    return set;
++}
++
++void DescriptorHeap::FreeTableSet(u32 count, vk::DescriptorSet set) {
++    const auto it = table_set_pool.find(std::bit_cast<u64>(set));
++    if (it == table_set_pool.end()) {
++        return;
++    }
++    device.freeDescriptorSets(it->second, set);
++    table_set_pool.erase(it);
++}
++
+ DescriptorHeap::~DescriptorHeap() {
++    for (auto& [count, pools] : table_pools) {
++        for (const auto pool : pools.pools) {
++            device.destroyDescriptorPool(pool);
++        }
++    }
+     device.destroyDescriptorPool(curr_pool);
+     for (const auto [pool, tick] : pending_pools) {
+         work_semaphore->Wait(tick);
+diff --git a/src/video_core/renderer_vulkan/vk_resource_pool.h b/src/video_core/renderer_vulkan/vk_resource_pool.h
+index fc2a1de7..5f6f6978 100644
+--- a/src/video_core/renderer_vulkan/vk_resource_pool.h
++++ b/src/video_core/renderer_vulkan/vk_resource_pool.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <deque>
++#include <map>
+ #include <vector>
+ #include <boost/container/static_vector.hpp>
+ #include <tsl/robin_map.h>
+@@ -75,6 +76,10 @@ public:
+ 
+     vk::DescriptorSet Commit(vk::DescriptorSetLayout set_layout);
+ 
++    vk::DescriptorSetLayout GetTableLayout(u32 count);
++    vk::DescriptorSet AllocateTableSet(u32 count);
++    void FreeTableSet(u32 count, vk::DescriptorSet set);
++
+ private:
+     void CreateDescriptorPool();
+ 
+@@ -87,6 +92,12 @@ private:
+     std::deque<std::pair<vk::DescriptorPool, u64>> pending_pools;
+     using DescSetBatch = boost::container::static_vector<vk::DescriptorSet, DescriptorSetBatch>;
+     tsl::robin_map<u64, DescSetBatch> descriptor_sets;
++    struct TablePools {
++        std::vector<vk::DescriptorPool> pools;
++    };
++    std::map<u32, vk::UniqueDescriptorSetLayout> table_layouts;
++    std::map<u32, TablePools> table_pools;
++    std::map<u64, vk::DescriptorPool> table_set_pool;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_runtime.cpp b/src/video_core/renderer_vulkan/vk_runtime.cpp
+index e6feb7be..627c0c17 100644
+--- a/src/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -175,7 +175,11 @@ bool Runtime::Transit(VideoCore::Image* image, VideoCore::Image::BackingImage* b
+         image->InvalidateSubrects();
+     }
+     image->GetBarriers(image_barriers, *backing, dst_layout, dst_access, dst_stage, subres_range);
+-    return image_barriers.size() != prev_num_barriers;
++    const bool added = image_barriers.size() != prev_num_barriers;
++    if (added && image->table_bound) {
++        ++VideoCore::Image::table_epoch;
++    }
++    return added;
+ }
+ 
+ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index 6be605ea..c4264805 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "video_core/dbg_prof.h"
+ #include "common/assert.h"
+ #include "common/debug.h"
+ #include "common/thread.h"
+@@ -105,6 +106,7 @@ vk::CommandBuffer Scheduler::UploadCommandBuffer() {
+ }
+ 
+ void Scheduler::Flush(SubmitInfo& info) {
++    DbgProf::Scope prof_flush{DbgProf::Flush};
+     // When flushing, we only send data to the driver; no waiting is necessary.
+     SubmitExecution(info);
+ }
+@@ -115,6 +117,7 @@ void Scheduler::Flush() {
+ }
+ 
+ void Scheduler::Finish() {
++    DbgProf::Scope prof_finish{DbgProf::Finish};
+     // When finishing, we need to wait for the submission to have executed on the device.
+     const u64 presubmit_tick = CurrentTick();
+     SubmitInfo info{};
+@@ -123,6 +126,7 @@ void Scheduler::Finish() {
+ }
+ 
+ void Scheduler::Wait(u64 tick) {
++    DbgProf::Scope prof_wait{DbgProf::Wait};
+     if (tick >= work_semaphore.CurrentTick()) {
+         // Make sure we are not waiting for the current tick without signalling
+         SubmitInfo info{};
+diff --git a/src/video_core/texture_cache/image.h b/src/video_core/texture_cache/image.h
+index 8aacb686..af3c8637 100644
+--- a/src/video_core/texture_cache/image.h
++++ b/src/video_core/texture_cache/image.h
+@@ -205,6 +205,8 @@ public:
+         u32 is_storage : 1;
+         u32 force_general : 1;
+     } binding{};
++    bool table_bound{};
++    static inline u64 table_epoch{};
+ 
+ private:
+     static Common::IncrementalIdProvider<u64> global_image_uid;
+diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
+index 05f3bb2a..549cd79c 100644
+--- a/src/video_core/texture_cache/texture_cache.cpp
++++ b/src/video_core/texture_cache/texture_cache.cpp
+@@ -1,8 +1,13 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "video_core/dbg_prof.h"
+ #include <algorithm>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
+ #include <limits>
++#include <string>
+ #include <xxhash.h>
+ 
+ #include "common/assert.h"
+@@ -22,6 +27,8 @@
+ #include "video_core/texture_cache/texture_cache.h"
+ #include "video_core/texture_cache/tile_manager.h"
+ 
++#include <vulkan/vulkan_format_traits.hpp>
++
+ namespace VideoCore {
+ 
+ static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
+@@ -103,10 +110,115 @@ void TextureCache::ProcessDownloadImages() {
+         DownloadImageMemory(image_id);
+     }
+     download_images.clear();
++    DbgProf::Scope prof_fin{DbgProf::FinishDownloadImages};
+     scheduler.Finish();
+     scheduler.PopPendingOperations();
+ }
+ 
++std::string TextureCache::DebugDumpRenderTargets() {
++    static const char* const dump_dir = std::getenv("SHADPS4_RT_DUMP_DIR");
++    if (!dump_dir || !*dump_dir) {
++        return {};
++    }
++    namespace fs = std::filesystem;
++    static u32 dump_counter = 0;
++    const fs::path trigger = fs::path{dump_dir} / "trigger";
++    std::error_code ec;
++    if (!fs::exists(trigger, ec)) {
++        return {};
++    }
++    fs::remove(trigger, ec);
++    const fs::path out_dir = fs::path{dump_dir} / fmt::format("dump_{}", dump_counter++);
++    fs::create_directories(out_dir, ec);
++    std::ofstream index{out_dir / "index.tsv"};
++    index << "idx\tslot\taddr\tguest_size\twidth\theight\tdepth\tlayers\tmips\tnum_bits\tvk_format"
++             "\ttile_mode\ttype\trt\tdepth_target\tstorage\ttexture\tvo_surface\tbound\tis_target"
++             "\tgpu_modified\tlast_tick\tcur_tick\tbytes\treason\n";
++    const u64 cur_tick = scheduler.CurrentTick();
++    u32 written = 0;
++    for (u32 slot = 0; slot < (1u << 18) && written < 600; ++slot) {
++        const ImageId id{slot};
++        if (!slot_images.IsAllocated(id)) {
++            continue;
++        }
++        Image& image = slot_images[id];
++        const bool wanted = image.usage.render_target || image.usage.depth_target ||
++                            image.usage.storage || image.usage.vo_surface;
++        if (!wanted || !image.backing) {
++            continue;
++        }
++        const u32 idx = written++;
++        const auto& info = image.info;
++        std::string reason;
++        u64 bytes = 0;
++        const u32 w = info.size.width;
++        const u32 h = info.size.height;
++        const u32 d = info.props.is_volume ? info.size.depth : 1u;
++        const bool is_depth_fmt = !!(image.aspect_mask & vk::ImageAspectFlagBits::eDepth);
++        u64 elem = 0;
++        if (is_depth_fmt) {
++            switch (info.pixel_format) {
++            case vk::Format::eD16Unorm:
++            case vk::Format::eD16UnormS8Uint:
++                elem = 2;
++                break;
++            default:
++                elem = 4;
++                break;
++            }
++        } else {
++            elem = vk::blockSize(info.pixel_format);
++        }
++        if (info.num_samples > 1) {
++            reason = "multisampled";
++        } else if (w > 8192 || h > 8192 || w == 0 || h == 0) {
++            reason = "too_large";
++        } else if (info.props.is_block) {
++            reason = "block_format";
++        } else if (image.backing->image.image_ci.format != info.pixel_format) {
++            reason = "backing_format_mismatch";
++        }
++        if (reason.empty()) {
++            const u64 size = u64{w} * h * d * elem;
++            const auto staging = runtime.GetStagingPool().Request(size, MemoryType::HostCached, 16);
++            const vk::BufferImageCopy copy{
++                .bufferOffset = staging.offset,
++                .bufferRowLength = 0,
++                .bufferImageHeight = 0,
++                .imageSubresource{
++                    .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
++                    .mipLevel = 0,
++                    .baseArrayLayer = 0,
++                    .layerCount = 1,
++                },
++                .imageOffset = {0, 0, 0},
++                .imageExtent = {w, h, d},
++            };
++            runtime.DownloadImage(&image, staging.buffer, std::span{&copy, 1});
++            DbgProf::Scope prof_fin{DbgProf::FinishTexA};
++            scheduler.Finish();
++            staging.Invalidate();
++            std::ofstream raw{out_dir / fmt::format("{}.raw", idx), std::ios::binary};
++            raw.write(reinterpret_cast<const char*>(staging.mapped), static_cast<std::streamsize>(size));
++            bytes = size;
++        }
++        index << idx << '\t' << slot << "\t0x" << std::hex << info.guest_address << std::dec << '\t'
++              << info.guest_size << '\t' << w << '\t' << h << '\t' << d << '\t'
++              << info.resources.layers << '\t' << info.resources.levels << '\t' << info.num_bits
++              << '\t' << vk::to_string(info.pixel_format) << '\t' << static_cast<u32>(info.tile_mode)
++              << '\t' << static_cast<u32>(info.type) << '\t' << image.usage.render_target << '\t'
++              << image.usage.depth_target << '\t' << image.usage.storage << '\t'
++              << image.usage.texture << '\t' << image.usage.vo_surface << '\t'
++              << image.binding.is_bound << '\t' << image.binding.is_target << '\t'
++              << (True(image.flags & ImageFlagBits::GpuModified) ? 1 : 0) << '\t'
++              << image.tick_accessed_last << '\t' << cur_tick << '\t' << bytes << '\t' << reason
++              << '\n';
++    }
++    index.flush();
++    LOG_WARNING(Render_Vulkan, "RT dump {} written: {} images", dump_counter - 1, written);
++    return out_dir.string();
++}
++
+ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags flags) {
+     Image& image = slot_images[image_id];
+     if (False(image.flags & ImageFlagBits::GpuModified)) {
+@@ -169,6 +281,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
+     if (is_priority) {
+         scheduler.DeferPriorityOperation(std::move(write_data));
+     } else if (is_sync) {
++        DbgProf::Scope prof_fin{DbgProf::FinishTexB};
+         scheduler.Finish();
+         write_data();
+     } else {
+@@ -194,6 +307,10 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
+     ForEachImageInRegion(pages_start, pages_end - pages_start,
+                          [&](ImageId image_id, Image&) { image_ids.push_back(image_id); });
+ 
++    if (!image_ids.empty()) {
++        ++epoch;
++        ++epoch_sources[2];
++    }
+     for (const auto image_id : image_ids) {
+         Image& image = slot_images[image_id];
+         std::scoped_lock lk{image.mutex};
+@@ -236,6 +353,15 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+                 return;
+             }
+             // Ensure image is reuploaded when accessed again.
++            if (False(image.flags & ImageFlagBits::GpuDirty)) {
++                if (gpu_dirty_log.size() >= (1u << 16)) {
++                    gpu_dirty_base += gpu_dirty_log.size();
++                    gpu_dirty_log.clear();
++                    ++epoch;
++                }
++                gpu_dirty_log.push_back(image_id);
++                ++epoch_sources[3];
++            }
+             image.flags |= ImageFlagBits::GpuDirty;
+             next_end = std::max<VAddr>(next_end, next + image.info.guest_size);
+         });
+@@ -243,13 +369,40 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+     }
+ }
+ 
++void TextureCache::BumpBucketEpochs(VAddr addr, size_t size) {
++    const u64 first_bucket = addr >> 24;
++    const u64 last_bucket = (addr + std::max<size_t>(size, 1) - 1) >> 24;
++    for (u64 bucket = first_bucket; bucket <= last_bucket && bucket < first_bucket + 64; ++bucket) {
++        ++bucket_epochs[bucket & 63];
++    }
++}
++
+ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
+-    ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
++    const u64 first_bucket = addr >> 24;
++    const u64 last_bucket = (addr + std::max<size_t>(size, 1) - 1) >> 24;
++    u64 signature = 0;
++    for (u64 bucket = first_bucket; bucket <= last_bucket && bucket < first_bucket + 64; ++bucket) {
++        signature += bucket_epochs[bucket & 63];
++    }
++    auto& scan = gpu_dirty_scans[std::pair<VAddr, size_t>{addr, size}];
++    const auto hash_image = [&](Image& image) {
+         if (image.gpu_hash == 0) {
+             // Read backing pages directly, without faulting through the guest readback path.
+             image.gpu_hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
+         }
++    };
++    if (scan.signature == signature) {
++        for (const ImageId image_id : scan.images) {
++            hash_image(slot_images[image_id]);
++        }
++        return;
++    }
++    scan.images.clear();
++    ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
++        scan.images.push_back(image_id);
++        hash_image(image);
+     });
++    scan.signature = signature;
+ }
+ 
+ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+@@ -949,6 +1102,9 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
+ }
+ 
+ void TextureCache::RegisterImage(ImageId image_id) {
++    ++epoch;
++    ++epoch_sources[0];
++    BumpBucketEpochs(slot_images[image_id].info.guest_address, slot_images[image_id].info.guest_size);
+     Image& image = slot_images[image_id];
+     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
+                "Trying to register an already registered image");
+@@ -968,6 +1124,9 @@ void TextureCache::RegisterImage(ImageId image_id) {
+ }
+ 
+ void TextureCache::UnregisterImage(ImageId image_id) {
++    ++epoch;
++    ++epoch_sources[1];
++    BumpBucketEpochs(slot_images[image_id].info.guest_address, slot_images[image_id].info.guest_size);
+     Image& image = slot_images[image_id];
+     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
+                "Trying to unregister an already unregistered image");
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index 636a6298..90b627fc 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <mutex>
+ #include <optional>
+ #include <thread>
+@@ -124,6 +125,30 @@ public:
+     /// Invalidates any image in the logical page range.
+     void InvalidateMemory(VAddr addr, size_t size);
+ 
++    void TouchImageId(ImageId image_id) {
++        TouchImage(slot_images[image_id]);
++    }
++
++    [[nodiscard]] u64 EpochSource(u32 index) {
++        return epoch_sources[index].exchange(0);
++    }
++
++    [[nodiscard]] u64 GpuDirtyPosition() const noexcept {
++        return gpu_dirty_base + gpu_dirty_log.size();
++    }
++
++    [[nodiscard]] u64 GpuDirtyBase() const noexcept {
++        return gpu_dirty_base;
++    }
++
++    [[nodiscard]] ImageId GpuDirtyAt(u64 position) const {
++        return gpu_dirty_log[position - gpu_dirty_base];
++    }
++
++    [[nodiscard]] u64 Epoch() const noexcept {
++        return epoch.load(std::memory_order_relaxed);
++    }
++
+     /// Marks an image as dirty if it exists at the provided address.
+     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
+ 
+@@ -136,6 +161,8 @@ public:
+     /// Schedules a copy of pending images for download back to CPU memory.
+     void ProcessDownloadImages();
+ 
++    std::string DebugDumpRenderTargets();
++
+     /// Retrieves the image handle of the image with the provided attributes.
+     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
+ 
+@@ -362,6 +389,7 @@ private:
+ 
+     /// Register image in the page table
+     void RegisterImage(ImageId image);
++    void BumpBucketEpochs(VAddr addr, size_t size);
+ 
+     /// Unregister image from the page table
+     void UnregisterImage(ImageId image);
+@@ -425,6 +453,17 @@ private:
+     u64 pressure_gc_samplers = 0;
+     u64 critical_gc_samplers = 0;
+     u64 gc_tick = 0;
++    std::atomic<u64> epoch{0};
++    u64 registration_epoch{0};
++    struct GpuDirtyScan {
++        u64 signature{~0ull};
++        boost::container::small_vector<ImageId, 4> images;
++    };
++    absl::flat_hash_map<std::pair<VAddr, size_t>, GpuDirtyScan> gpu_dirty_scans;
++    std::array<std::atomic<u64>, 4> epoch_sources{};
++    std::array<u64, 64> bucket_epochs{};
++    std::vector<ImageId> gpu_dirty_log;
++    u64 gpu_dirty_base{0};
+     Common::LRUCache<Image> image_lru_cache;
+     Common::LRUCache<Sampler> sampler_lru_cache;
+     const bool readback_linear_images;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index aa7c26c6..58fade8c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -98,11 +98,13 @@ set(GCN_TEST_SOURCES
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/control_flow_graph.cpp
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/format.cpp
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/decode.cpp
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/decode.h
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/fetch_shader.cpp
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/fetch_shader.h
++    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/instruction.cpp
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/translate/data_share.cpp
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/translate/export.cpp
+     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/frontend/translate/translate.cpp
+@@ -168,6 +170,7 @@ set(GCN_TEST_SOURCES
+     gcn/translator.cpp
+ 
+     # Tests
++    gcn/test_control_flow_graph.cpp
+     gcn/test_gcn_instructions.cpp
+ )
+ 
+diff --git a/tests/gcn/test_control_flow_graph.cpp b/tests/gcn/test_control_flow_graph.cpp
+new file mode 100644
+index 00000000..ee71f496
+--- /dev/null
++++ b/tests/gcn/test_control_flow_graph.cpp
+@@ -0,0 +1,97 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <span>
++#include <vector>
++#include <gtest/gtest.h>
++
++#include "common/object_pool.h"
++#include "shader_recompiler/frontend/control_flow_graph.h"
++#include "shader_recompiler/frontend/decode.h"
++
++using namespace Shader::Gcn;
++
++namespace {
++
++std::vector<GcnInst> Decode(std::span<const u32> code) {
++    GcnCodeSlice slice(code.data(), code.data() + code.size());
++    GcnDecodeContext decoder;
++    std::vector<GcnInst> insts;
++    while (!slice.atEnd()) {
++        insts.push_back(decoder.decodeInstruction(slice));
++    }
++    return insts;
++}
++
++// Returns the divergence blocks, the targets of the blocks that branch on EXEC.
++std::vector<const Block*> DivergenceBlocks(CFG& cfg) {
++    std::vector<const Block*> result;
++    for (const Block& block : cfg) {
++        if (block.cond == Shader::IR::Condition::Execnz && block.branch_true) {
++            result.push_back(block.branch_true);
++        }
++    }
++    return result;
++}
++
++bool InScope(const std::vector<const Block*>& scopes, u32 index) {
++    return std::ranges::any_of(scopes, [index](const Block* block) {
++        return block->begin_index <= index && index <= block->end_index;
++    });
++}
++
++} // namespace
++
++// Waterfall loop where the mask of remaining threads is updated between two vector instructions
++// of the EXEC scope. The scalar instruction runs for the whole wave, so it must stay out of it.
++TEST(ControlFlowGraphTest, ScalarInstructionInsideExecScopeRunsForWholeWave) {
++    const std::vector<u32> code = {
++        0x7e26051b,             // 0: v_readfirstlane_b32 s19, v27
++        0xbefc0313,             // 1: s_mov_b32 m0, s19
++        0xd1a4002a, 0x00023613, // 2: v_cmpx_eq_u32 s[42:43], s19, v27
++        0x7e00851c,             // 3: v_movreld_b32 v0, v28
++        0x7e02851d,             // 4: v_movreld_b32 v1, v29
++        0x7e048521,             // 5: v_movreld_b32 v2, v33
++        0x8aa82a28,             // 6: s_andn2_b64 s[40:41], s[40:41], s[42:43]
++        0x7e068523,             // 7: v_movreld_b32 v3, v35
++        0xbefe0428,             // 8: s_mov_b64 exec, s[40:41]
++        0xbf85fff5,             // 9: s_cbranch_scc1 0
++        0xbf810000,             // 10: s_endpgm
++    };
++    const auto insts = Decode(code);
++    ASSERT_EQ(insts.size(), 11u);
++
++    Common::ObjectPool<Block> block_pool{64};
++    CFG cfg{block_pool, insts};
++    const auto scopes = DivergenceBlocks(cfg);
++
++    EXPECT_FALSE(InScope(scopes, 6)) << cfg.Dot();
++    for (const u32 index : {3u, 4u, 5u, 7u}) {
++        EXPECT_TRUE(InScope(scopes, index)) << "instruction " << index << '\n' << cfg.Dot();
++    }
++    EXPECT_FALSE(InScope(scopes, 8)) << cfg.Dot();
++}
++
++// A scalar instruction that reads a scalar register written inside the scope only has a value in
++// the active threads, so the scope is left as it is.
++TEST(ControlFlowGraphTest, ScalarInstructionReadingScopeResultStaysInScope) {
++    const std::vector<u32> code = {
++        0x7da40080,             // 0: v_cmpx_eq_u32 vcc, 0, v0
++        0xd184002c, 0x00020280, // 1: v_cmp_eq_u32 s[44:45], 0, v1
++        0x87aa2c28,             // 2: s_and_b64 s[42:43], s[40:41], s[44:45]
++        0x7e020300,             // 3: v_mov_b32 v1, v0
++        0xbefe0428,             // 4: s_mov_b64 exec, s[40:41]
++        0xbf810000,             // 5: s_endpgm
++    };
++    const auto insts = Decode(code);
++    ASSERT_EQ(insts.size(), 6u);
++
++    Common::ObjectPool<Block> block_pool{64};
++    CFG cfg{block_pool, insts};
++    const auto scopes = DivergenceBlocks(cfg);
++
++    ASSERT_EQ(scopes.size(), 1u) << cfg.Dot();
++    EXPECT_EQ(scopes[0]->begin_index, 1u);
++    EXPECT_EQ(scopes[0]->end_index, 3u);
++}

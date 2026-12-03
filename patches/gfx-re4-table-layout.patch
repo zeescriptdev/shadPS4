@@ -1,0 +1,204 @@
+diff --git a/src/shader_recompiler/info.h b/src/shader_recompiler/info.h
+index 762f3530..e30597ff 100644
+--- a/src/shader_recompiler/info.h
++++ b/src/shader_recompiler/info.h
+@@ -104,6 +104,7 @@ struct Info : InfoPersistent {
+     std::function<bool(VAddr, void*, u64)> read_descriptor_memory;
+     std::span<const u32> user_data;
+     std::vector<u32> flattened_ud_buf;
++    std::vector<u32> descriptor_scratch;
+     PersistentSrtInfo srt_info;
+ 
+     AttributeFlags loads{};
+@@ -213,11 +214,27 @@ struct Info : InfoPersistent {
+         auto* destination = flattened_ud_buf.data() + image.sharp_fetch.offsets[0];
+         std::fill_n(destination, image.descriptor_count * 8, 0u);
+         const auto table = image.descriptor_table.GetSharp(*this);
+-        const u64 size = std::min<u64>(table.GetSize(), (image.descriptor_count - 1) * 32ull);
+-        if (table && table.base_address != 0 && size != 0) {
++        const u64 record_size = u64{image.descriptor_stride_dw} * 4;
++        const u64 count = image.descriptor_count - 1;
++        const u64 size = std::min<u64>(table.GetSize(), count * record_size);
++        if (!table || table.base_address == 0 || size == 0 || record_size == 0) {
++            return;
++        }
++        constexpr u64 SlotBytes = 8 * sizeof(u32);
++        const u64 offset_bytes = u64{image.descriptor_offset_dw} * 4;
++        if (record_size == SlotBytes && offset_bytes == 0) {
+             if (!read_descriptor_memory(table.base_address, destination, size)) {
+                 std::fill_n(destination, image.descriptor_count * 8, 0u);
+             }
++            return;
++        }
++        descriptor_scratch.resize(size);
++        if (!read_descriptor_memory(table.base_address, descriptor_scratch.data(), size)) {
++            return;
++        }
++        for (u64 i = 0; i < count && (i + 1) * record_size <= size; ++i) {
++            std::memcpy(destination + i * 8,
++                        descriptor_scratch.data() + i * record_size + offset_bytes, SlotBytes);
+         }
+     }
+ 
+diff --git a/src/shader_recompiler/ir/passes/resource_discover_pass.cpp b/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
+index 050759fc..ed69e79b 100644
+--- a/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
+@@ -468,7 +468,9 @@ static void DiscoverBufferImageArrays(ResourceDiscoveryList& resources, const Pr
+             continue;
+         }
+         const auto offset = DescribeDescriptorOffset(first->Arg(1));
+-        bool contiguous = offset.scale == 8 && offset.offset == 0;
++        const u64 stride_dw = offset.scale;
++        const u64 offset_dw = offset.offset;
++        bool contiguous = stride_dw >= 8 && stride_dw <= 256 && offset_dw + 8 <= stride_dw;
+         for (u32 dw = 1; dw < 8 && contiguous; ++dw) {
+             auto* read = sharp.dwords[dw].TryInst();
+             if (!read || read->GetOpcode() != IR::Opcode::ReadConstBuffer ||
+@@ -477,7 +479,8 @@ static void DiscoverBufferImageArrays(ResourceDiscoveryList& resources, const Pr
+                 break;
+             }
+             const auto next = DescribeDescriptorOffset(read->Arg(1));
+-            contiguous = next.index == offset.index && next.scale == 8 && next.offset == dw;
++            contiguous = next.index == offset.index && next.scale == stride_dw &&
++                         next.offset == offset_dw + dw;
+         }
+         bool scalar_source = true;
+         for (u32 dw = 0; dw < 4; ++dw) {
+@@ -494,6 +497,8 @@ static void DiscoverBufferImageArrays(ResourceDiscoveryList& resources, const Pr
+         }
+         MarkReadConstBufferSharpSources(resource.image_array_buffer);
+         resource.image_array_index = offset.index;
++        resource.image_array_stride_dw = static_cast<u32>(stride_dw);
++        resource.image_array_offset_dw = static_cast<u32>(offset_dw);
+     }
+     for (const auto& resource : resources) {
+         if (resource.image_array_index.IsEmpty()) {
+diff --git a/src/shader_recompiler/ir/passes/resource_pass.h b/src/shader_recompiler/ir/passes/resource_pass.h
+index b0ea787e..d9e0c1ce 100644
+--- a/src/shader_recompiler/ir/passes/resource_pass.h
++++ b/src/shader_recompiler/ir/passes/resource_pass.h
+@@ -32,6 +32,8 @@ struct ResourceDiscovery {
+     std::array<SharpReference, 2> sharps;
+     SharpReference image_array_buffer{};
+     IR::Value image_array_index{};
++    u32 image_array_stride_dw{};
++    u32 image_array_offset_dw{};
+ };
+ using ResourceDiscoveryList = boost::container::small_vector<ResourceDiscovery, 32>;
+ 
+diff --git a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+index a014edf1..7e136d70 100644
+--- a/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
++++ b/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+@@ -116,6 +116,8 @@ public:
+         const u32 index{Add(image_resources, desc, [&desc](const auto& existing) {
+             return desc.sharp_fetch == existing.sharp_fetch &&
+                    desc.descriptor_count == existing.descriptor_count &&
++                   desc.descriptor_stride_dw == existing.descriptor_stride_dw &&
++                   desc.descriptor_offset_dw == existing.descriptor_offset_dw &&
+                    desc.is_array == existing.is_array &&
+                    desc.mip_fallback_mode == existing.mip_fallback_mode &&
+                    desc.constant_mip_index == existing.constant_mip_index &&
+@@ -240,15 +242,20 @@ static std::optional<ImageResource> PrepareBufferImageArray(const ResourceDiscov
+         .sharp_fetch = ConstructSharpFetch<AmdGpu::Buffer>(resource.image_array_buffer),
+     };
+     const auto table = source.GetSharp(info);
+-    const u64 count = table.GetSize() / sizeof(AmdGpu::Image);
++    const u64 record_size = u64{resource.image_array_stride_dw} * 4;
++    const u64 table_count = record_size != 0 ? table.GetSize() / record_size : 0;
++    constexpr u64 MaxTableDescriptors = 6144;
++    const u64 count = std::min(table_count, MaxTableDescriptors);
+     if (!table || table.base_address == 0 || table.swizzle_enable || count == 0 ||
+-        table.GetSize() % sizeof(AmdGpu::Image) != 0) {
++        table.GetSize() % record_size != 0) {
+         LOG_WARNING(Render_Recompiler, "Unsupported image descriptor table: size={:#x}",
+                     table.GetSize());
+         return std::nullopt;
+     }
+     for (const auto& image : info.images) {
+         if (image.descriptor_count == count + 1 &&
++            image.descriptor_stride_dw == resource.image_array_stride_dw &&
++            image.descriptor_offset_dw == resource.image_array_offset_dw &&
+             image.descriptor_table.sharp_fetch == source.sharp_fetch) {
+             return image;
+         }
+@@ -268,6 +275,8 @@ static std::optional<ImageResource> PrepareBufferImageArray(const ResourceDiscov
+     image.sharp_fetch.summary = SharpFetch<AmdGpu::Image>::Summary::SingleLoad;
+     image.sharp_fetch.offsets[0] = base;
+     image.descriptor_count = static_cast<u32>(count + 1);
++    image.descriptor_stride_dw = resource.image_array_stride_dw;
++    image.descriptor_offset_dw = resource.image_array_offset_dw;
+     image.descriptor_table = source;
+     info.srt_info.flattened_bufsize_dw += image.descriptor_count * 8;
+     info.flattened_ud_buf.resize(info.srt_info.flattened_bufsize_dw);
+@@ -295,6 +304,8 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+         .sharp_fetch =
+             array ? array->sharp_fetch : ConstructSharpFetch<AmdGpu::Image>(resource.sharps[0]),
+         .descriptor_count = array ? array->descriptor_count : 0,
++        .descriptor_stride_dw = array ? array->descriptor_stride_dw : 0,
++        .descriptor_offset_dw = array ? array->descriptor_offset_dw : 0,
+         .descriptor_table = array ? array->descriptor_table : BufferResource{},
+         .is_depth = bool(inst_info.is_depth),
+         .is_atomic = is_atomic,
+@@ -381,13 +392,16 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
+     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+ 
+     if (array) {
+-        for (const auto value : resource.sharps[0].dwords) {
+-            auto* read = value.TryInst();
++        for (u32 dw = 0; dw < resource.sharps[0].dwords.size(); ++dw) {
++            auto* read = resource.sharps[0].dwords[dw].TryInst();
+             if (read && read->GetOpcode() == IR::Opcode::ReadConstBuffer) {
+                 IR::IREmitter reader{*read->GetParent(),
+                                      IR::Block::InstructionList::s_iterator_to(*read)};
++                const IR::U32 packed_offset = reader.IAdd(
++                    reader.ShiftLeftLogical(IR::U32{resource.image_array_index}, reader.Imm32(3)),
++                    reader.Imm32(dw));
+                 read->ReplaceUsesWith(reader.ReadConstArray(
+-                    reader.Imm32(array->sharp_fetch.offsets[0]), IR::U32{read->Arg(1)},
++                    reader.Imm32(array->sharp_fetch.offsets[0]), packed_offset,
+                     reader.Imm32((array->descriptor_count - 1) * 8)));
+             }
+         }
+diff --git a/src/shader_recompiler/resource.h b/src/shader_recompiler/resource.h
+index 9542035f..4ea54175 100644
+--- a/src/shader_recompiler/resource.h
++++ b/src/shader_recompiler/resource.h
+@@ -129,6 +129,8 @@ enum class MipStorageFallbackMode : u16 {
+ struct ImageResource {
+     SharpFetch<AmdGpu::Image> sharp_fetch{};
+     u32 descriptor_count{};
++    u32 descriptor_stride_dw{};
++    u32 descriptor_offset_dw{};
+     BufferResource descriptor_table{};
+     bool is_depth{};
+     bool is_atomic{};
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 2b5206e8..aad47d0d 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -36,7 +36,7 @@ constexpr static auto SpirvVersion1_6 = 0x00010600U;
+ constexpr static std::array DescriptorHeapSizes = {
+     vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
+     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
+-    vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
++    vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 1048576},
+     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
+     vk::DescriptorPoolSize{vk::DescriptorType::eSampler, 1024},
+ };
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index b54ab273..1770c5c2 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -12,8 +12,8 @@
+ 
+ namespace Serialization {
+ /* You should increment versions below once corresponding serialization scheme is changed. */
+-static constexpr u32 ShaderBinaryVersion = 15u;
+-static constexpr u32 ShaderMetaVersion = 8u;
++static constexpr u32 ShaderBinaryVersion = 16u;
++static constexpr u32 ShaderMetaVersion = 9u;
+ static constexpr u32 PipelineKeyVersion = 5u;
+ } // namespace Serialization
+ 

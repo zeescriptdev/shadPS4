@@ -1,0 +1,43 @@
+KosmicKrisp + Mesa MR !45585 (VK_KHR_fragment_shader_barycentric), x86_64
+
+MR:        https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45585 (Draft)
+MR head:   2cb4da721f5 "kk: Advertise VK_KHR_fragment_shader_barycentric" (fetched 2026-12-02)
+MR base:   674c54fd70e "kk: Add sync workaround option for Doom 2016" (upstream main, 2026-11-28)
+Pinned:    wrapper mesa-kosmickrisp 89621426, nested mesa 1c853169eff "kk: Add sparse buffer binding" (2026-09-26)
+
+Strategy: the MR does not apply cleanly to the pin (kk_cmd_draw.c, kk_shader.c, docs rejects; the draw/barrier code
+it builds on was reworked upstream after the pin). So the mesa tree was moved to the MR head itself, and the pin's
+fork-only "sparse buffer binding" commit (not in upstream; the emulator needs it for BDA/sparse buffers) was
+re-applied by hand on top (13 files, see .sparse-port.patch). Without that port the emulator asserts
+"Failed to get buffer device address" (buffer.cpp:125).
+
+Files:
+  kk-fragment-shader-barycentric-mr45585.patch              full diff pin(1c853169eff) -> MR head + sparse port + fixes (15 MB, 3200+ files)
+  kk-fragment-shader-barycentric-mr45585.mr-only.patch      MR's own 4 commits (674c54fd70e..2cb4da721f5)
+  kk-fragment-shader-barycentric-mr45585.sparse-port.patch  hand port of the pin's sparse buffer commit onto the MR head
+  kk-fragment-shader-barycentric-mr45585.fixes.patch        fix on top of the MR (kk_nir_lower_per_vertex.{c,h}): see below
+
+Reproduce (Apple Silicon host, Xcode installed):
+  brew install cmake meson ninja pkg-config llvm spirv-tools spirv-llvm-translator
+  python3 -m venv venv && venv/bin/pip install mako packaging pyyaml
+  export PATH=$PWD/venv/bin:/opt/homebrew/bin:$PATH      # do NOT put /opt/homebrew/opt/llvm/bin on PATH: brew clang has no SDK
+                                                           # sysroot, meson then builds zlib as a subproject and the dylib links @rpath/libz.1.dylib
+  git clone https://github.com/shadexternals/mesa-kosmickrisp wrapper   # at 89621426
+  cd wrapper/externals/mesa && git fetch https://gitlab.freedesktop.org/mesa/mesa.git refs/merge-requests/45585/head
+  git checkout FETCH_HEAD && git apply ../../kk-fragment-shader-barycentric-mr45585.sparse-port.patch && git apply ../../kk-fragment-shader-barycentric-mr45585.fixes.patch && cd ../..
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64
+  cmake --build build --parallel $(sysctl -n hw.ncpu)
+  -> build/outputs/libvulkan_kosmickrisp.dylib, build/outputs/kosmickrisp_mesa_icd.json
+Incremental note: after editing mesa sources the cmake wrapper does not re-copy outputs; run
+  meson compile -C build/externals/mesa/build-target vulkan_kosmickrisp kosmickrisp_mesa_icd
+(with MACOSX_DEPLOYMENT_TARGET=26.0 and the build-tools clc dirs on PATH) and copy
+build/externals/mesa/build-target/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib manually, or delete build/outputs first.
+
+Fix (fixes.patch): the MR's FS lowering replaces PerVertexKHR loads, then later DCE shrinks the FS reads (e.g. vary_05
+is read as x and yz only) while the VS still writes all four components, so Metal rejects the pipeline
+("Fragment input(s) `user(vary_05),user(vary_06)` mismatching vertex shader output type(s)": FS `uint3 vary_05 [[flat]]`
+vs VS `uint4 vary_05`). The fix runs nir_opt_dce on the FS inside kk_nir_lower_fs_per_vertex_inputs, records the
+components the FS reads per slot (map->fs_components) and trims the per-vertex VS stores in make_corner_template to them.
+
+Status: builds, pipelines create, the game boots and reaches the intro cutscene (see report); rendering still visibly wrong.
+Artefacts: /Users/zee/Games/shadps4-re4/build-gfx5 (patched), build-gfx5-baseline (unpatched pin, same emulator binary).

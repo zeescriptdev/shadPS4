@@ -1,0 +1,436 @@
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -26,6 +26,13 @@
+ #include "vk_device.h"
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
++
++#include "util/os_time.h"
++
++#include <dlfcn.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ static void
+ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+@@ -317,14 +324,119 @@
+ 
+    cmd->barrier.pending.before = 0u;
+    cmd->barrier.pending.after = 0u;
++}
++
++int kk_dbg_stats_enabled = -1;
++_Thread_local int kk_dbg_reason = KK_DBG_REASON_OTHER;
++static uint64_t kk_dbg_counts[KK_DBG_N];
++static uint64_t kk_dbg_last_ns;
++
++void
++kk_dbg_stats_init(void)
++{
++   const char *env = getenv("KK_DBG_STATS");
++   kk_dbg_stats_enabled = (env && env[0] && env[0] != '0') ? 1 : 0;
++   kk_dbg_last_ns = os_time_get_nano();
+ }
+ 
+ void
++kk_dbg_add(enum kk_dbg_stat stat, uint64_t value)
++{
++   __atomic_fetch_add(&kk_dbg_counts[stat], value, __ATOMIC_RELAXED);
++}
++
++static uintptr_t kk_dbg_break_addr[32];
++static uint64_t kk_dbg_break_count[32];
++
++static void
++kk_dbg_break_record(uintptr_t addr)
++{
++   for (unsigned i = 0; i < 32; i++) {
++      uintptr_t cur = __atomic_load_n(&kk_dbg_break_addr[i], __ATOMIC_RELAXED);
++      if (cur == 0) {
++         if (!__atomic_compare_exchange_n(&kk_dbg_break_addr[i], &cur, addr,
++                                          false, __ATOMIC_RELAXED,
++                                          __ATOMIC_RELAXED) &&
++             cur != addr)
++            continue;
++         cur = addr;
++      }
++      if (cur == addr) {
++         __atomic_fetch_add(&kk_dbg_break_count[i], 1, __ATOMIC_RELAXED);
++         return;
++      }
++   }
++}
++
++static void
++kk_dbg_break_print(void)
++{
++   Dl_info info;
++   for (unsigned i = 0; i < 32; i++) {
++      uintptr_t addr = __atomic_load_n(&kk_dbg_break_addr[i], __ATOMIC_RELAXED);
++      if (!addr)
++         break;
++      uint64_t n = __atomic_exchange_n(&kk_dbg_break_count[i], 0, __ATOMIC_RELAXED);
++      if (!n)
++         continue;
++      uintptr_t off = 0;
++      if (dladdr((void *)addr, &info) && info.dli_fbase)
++         off = addr - (uintptr_t)info.dli_fbase;
++      fprintf(stderr, "KK_DBG_BREAK caller_off=0x%" PRIxPTR " n=%" PRIu64 "\n",
++              off, n);
++   }
++}
++
++void
++kk_dbg_tick(void)
++{
++   uint64_t now = os_time_get_nano();
++   uint64_t last = __atomic_load_n(&kk_dbg_last_ns, __ATOMIC_RELAXED);
++   if (now - last < 1000000000ull)
++      return;
++   if (!__atomic_compare_exchange_n(&kk_dbg_last_ns, &last, now, false,
++                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++      return;
++   uint64_t c[KK_DBG_N];
++   for (unsigned i = 0; i < KK_DBG_N; i++)
++      c[i] = __atomic_exchange_n(&kk_dbg_counts[i], 0, __ATOMIC_RELAXED);
++   kk_dbg_break_print();
++   double secs = (double)(now - last) / 1e9;
++   fprintf(stderr,
++           "KK_DBG_STATS %.2fs: render_begin=%" PRIu64
++           " compute_begin=%" PRIu64 " (pv=%" PRIu64 " draw_other=%" PRIu64
++           ") render_break=%" PRIu64 " (pv=%" PRIu64 " draw_other=%" PRIu64
++           ") blit_begin=0 draws=%" PRIu64 " no_pv=%" PRIu64
++           " pv_direct=%" PRIu64 " pv_raw_indirect=%" PRIu64
++           " pv_compute=%" PRIu64 " (restart_list=%" PRIu64
++           " restart_strip=%" PRIu64 " indirect=%" PRIu64
++           ") count_in_vs=%" PRIu64 " pv_scan=%" PRIu64
++           " draw_ms=%.1f pred_draws=%" PRIu64 " pred_max_sum=%" PRIu64
++           " pred_max1=%" PRIu64 " render_break_pred=%" PRIu64 " pred_pv=%" PRIu64
++           " pred_cond=%" PRIu64 "\n",
++           secs, c[KK_DBG_RENDER_BEGIN], c[KK_DBG_COMPUTE_BEGIN],
++           c[KK_DBG_COMPUTE_BEGIN_PV], c[KK_DBG_COMPUTE_BEGIN_DRAW],
++           c[KK_DBG_RENDER_BREAK], c[KK_DBG_RENDER_BREAK_PV],
++           c[KK_DBG_RENDER_BREAK_DRAW], c[KK_DBG_DRAW_CALLS],
++           c[KK_DBG_DRAW_NO_PV], c[KK_DBG_DRAW_PV_DIRECT],
++           c[KK_DBG_DRAW_PV_RAW_INDIRECT], c[KK_DBG_DRAW_PV_COMPUTE],
++           c[KK_DBG_DRAW_PV_COMPUTE_RESTART_LIST],
++           c[KK_DBG_DRAW_PV_COMPUTE_RESTART_STRIP],
++           c[KK_DBG_DRAW_PV_COMPUTE_INDIRECT], c[KK_DBG_DRAW_PV_CACHED],
++           c[KK_DBG_DRAW_PV_SCAN], (double)c[KK_DBG_DRAW_NS] / 1e6,
++           c[KK_DBG_PRED_DRAWS], c[KK_DBG_PRED_MAX_SUM], c[KK_DBG_PRED_MAX1],
++           c[KK_DBG_RENDER_BREAK_PRED], c[KK_DBG_PRED_PV],
++           c[KK_DBG_PRED_COND]);
++}
++
++void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
+    struct kk_graphics_state *state = &cmd->state.gfx;
+    uint32_t view_mask = state->render.view_mask;
+    assert(state->render_pass_descriptor);
++   if (kk_dbg_on())
++      kk_dbg_add(KK_DBG_RENDER_BEGIN, 1);
+ 
+    /* Ensure no other active encoder, aka compute */
+    cs_end(cmd);
+@@ -381,6 +493,16 @@
+ {
+    /* If we are inside render, we need to force a restart later */
+    if (cmd->metal.render) {
++      if (kk_dbg_on()) {
++         kk_dbg_add(KK_DBG_RENDER_BREAK, 1);
++         kk_dbg_break_record((uintptr_t)__builtin_return_address(0));
++         if (kk_dbg_reason == KK_DBG_REASON_PV)
++            kk_dbg_add(KK_DBG_RENDER_BREAK_PV, 1);
++         else if (kk_dbg_reason == KK_DBG_REASON_DRAW)
++            kk_dbg_add(KK_DBG_RENDER_BREAK_DRAW, 1);
++         else if (kk_dbg_reason == KK_DBG_REASON_PRED)
++            kk_dbg_add(KK_DBG_RENDER_BREAK_PRED, 1);
++      }
+       kk_apply_attachment_store_ops(cmd, true);
+       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                MTL_STAGE_FRAGMENT,
+@@ -391,6 +513,13 @@
+    }
+ 
+    if (cmd->metal.compute == NULL) {
++      if (kk_dbg_on()) {
++         kk_dbg_add(KK_DBG_COMPUTE_BEGIN, 1);
++         if (kk_dbg_reason == KK_DBG_REASON_PV)
++            kk_dbg_add(KK_DBG_COMPUTE_BEGIN_PV, 1);
++         else if (kk_dbg_reason == KK_DBG_REASON_DRAW)
++            kk_dbg_add(KK_DBG_COMPUTE_BEGIN_DRAW, 1);
++      }
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -109,6 +109,7 @@
+    uint64_t per_vertex_indirect_addr;
+    /* Heap the PerVertexKHR buffer is allocated from, 0 if unused. */
+    uint64_t per_vertex_heap;
++   uint64_t per_vertex_count_addr;
+ };
+ 
+ struct kk_attachment {
+@@ -343,6 +344,56 @@
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
++
++enum kk_dbg_stat {
++   KK_DBG_RENDER_BEGIN,
++   KK_DBG_COMPUTE_BEGIN,
++   KK_DBG_COMPUTE_BEGIN_PV,
++   KK_DBG_COMPUTE_BEGIN_DRAW,
++   KK_DBG_RENDER_BREAK,
++   KK_DBG_RENDER_BREAK_PV,
++   KK_DBG_RENDER_BREAK_DRAW,
++   KK_DBG_DRAW_CALLS,
++   KK_DBG_DRAW_NO_PV,
++   KK_DBG_DRAW_PV_DIRECT,
++   KK_DBG_DRAW_PV_RAW_INDIRECT,
++   KK_DBG_DRAW_PV_COMPUTE,
++   KK_DBG_DRAW_PV_COMPUTE_RESTART_LIST,
++   KK_DBG_DRAW_PV_COMPUTE_RESTART_STRIP,
++   KK_DBG_DRAW_PV_COMPUTE_INDIRECT,
++   KK_DBG_DRAW_PV_CACHED,
++   KK_DBG_DRAW_PV_SCAN,
++   KK_DBG_DRAW_NS,
++   KK_DBG_PRED_DRAWS,
++   KK_DBG_PRED_MAX_SUM,
++   KK_DBG_PRED_MAX1,
++   KK_DBG_RENDER_BREAK_PRED,
++   KK_DBG_PRED_PV,
++   KK_DBG_PRED_COND,
++   KK_DBG_N,
++};
++
++enum kk_dbg_reason {
++   KK_DBG_REASON_OTHER,
++   KK_DBG_REASON_PV,
++   KK_DBG_REASON_DRAW,
++   KK_DBG_REASON_PRED,
++};
++
++extern int kk_dbg_stats_enabled;
++extern _Thread_local int kk_dbg_reason;
++void kk_dbg_stats_init(void);
++void kk_dbg_add(enum kk_dbg_stat stat, uint64_t value);
++void kk_dbg_tick(void);
++
++static inline bool
++kk_dbg_on(void)
++{
++   if (unlikely(kk_dbg_stats_enabled < 0))
++      kk_dbg_stats_init();
++   return kk_dbg_stats_enabled > 0;
++}
++
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+ 
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -27,6 +27,8 @@
+ 
+ #include "vulkan/runtime/vk_render_pass.h"
+ #include "vulkan/util/vk_format.h"
++
++#include "util/os_time.h"
+ 
+ static void
+ kk_cmd_buffer_dirty_render_pass(struct kk_cmd_buffer *cmd)
+@@ -2699,10 +2701,28 @@
+    *rast = draw;
+    return true;
+ }
++
++static void kk_draw_impl(struct kk_cmd_buffer *cmd,
++                         struct kk_draw_command *data);
+ 
+ static void
+ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
++   if (likely(!kk_dbg_on())) {
++      kk_draw_impl(cmd, data);
++      return;
++   }
++   uint64_t t0 = os_time_get_nano();
++   kk_draw_impl(cmd, data);
++   kk_dbg_reason = KK_DBG_REASON_OTHER;
++   kk_dbg_add(KK_DBG_DRAW_NS, os_time_get_nano() - t0);
++   kk_dbg_add(KK_DBG_DRAW_CALLS, 1);
++   kk_dbg_tick();
++}
++
++static void
++kk_draw_impl(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++{
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+@@ -2712,9 +2732,41 @@
+    data->restart_index = dyn->ia.primitive_restart_index;
+    data->flatshade_first =
+       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
++
++   struct kk_shader *count_vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   struct kk_shader *count_fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   cmd->state.gfx.per_draw_data.per_vertex_count_addr = 0u;
++   if (data->predicate_count == 1u &&
++       data->predicate_op[0] == KK_PREDICATE_GT_DRAW_ID && data->indirect &&
++       !cmd->state.shaders[MESA_SHADER_TESS_EVAL] &&
++       !cmd->state.shaders[MESA_SHADER_GEOMETRY] && count_vs &&
++       count_vs->info.vs.per_vertex_count_cull && data->predicate_addr[0] &&
++       ((count_fs && count_fs->info.fs.emulates_per_vertex_inputs)
++           ? (per_vertex_draws_raw_indirect(data) &&
++              !(data->indexed && data->restart))
++           : (!requires_unroll(cmd, data) &&
++              !mesa_prim_has_adjacency(data->prim)))) {
++      if (kk_dbg_on())
++         kk_dbg_add(KK_DBG_DRAW_PV_CACHED, 1);
++      cmd->state.gfx.per_draw_data.per_vertex_count_addr =
++         data->predicate_addr[0];
++      data->predicate_count = 0u;
++   }
+ 
+    /* Convert to indirect and process predicates. Skip draw if we fail. */
+    bool draw_was_predicated = data->predicate_count > 0;
++   if (kk_dbg_on() && draw_was_predicated) {
++      kk_dbg_reason = KK_DBG_REASON_PRED;
++      kk_dbg_add(KK_DBG_PRED_DRAWS, 1);
++      kk_dbg_add(KK_DBG_PRED_MAX_SUM, data->draw_count);
++      if (data->draw_count == 1)
++         kk_dbg_add(KK_DBG_PRED_MAX1, 1);
++      struct kk_shader *dfs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++      if (dfs && dfs->info.fs.emulates_per_vertex_inputs)
++         kk_dbg_add(KK_DBG_PRED_PV, 1);
++      if (cmd->state.cond_render.enabled)
++         kk_dbg_add(KK_DBG_PRED_COND, 1);
++   }
+    if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
+       return;
+ 
+@@ -2732,6 +2784,24 @@
+                      (data->indirect && !per_vertex_draws_raw_indirect(data)));
+ 
+    bool draw_requires_unroll = requires_unroll(cmd, data);
++   if (kk_dbg_on()) {
++      kk_dbg_reason = per_vertex_compute ? KK_DBG_REASON_PV : KK_DBG_REASON_DRAW;
++      if (!emulates_per_vertex)
++         kk_dbg_add(KK_DBG_DRAW_NO_PV, 1);
++      else if (per_vertex_compute) {
++         kk_dbg_add(KK_DBG_DRAW_PV_COMPUTE, 1);
++         if (data->indexed && data->restart)
++            kk_dbg_add(u_decomposed_prim(data->prim) == data->prim
++                          ? KK_DBG_DRAW_PV_COMPUTE_RESTART_LIST
++                          : KK_DBG_DRAW_PV_COMPUTE_RESTART_STRIP,
++                       1);
++         else
++            kk_dbg_add(KK_DBG_DRAW_PV_COMPUTE_INDIRECT, 1);
++      } else if (data->indirect)
++         kk_dbg_add(KK_DBG_DRAW_PV_RAW_INDIRECT, 1);
++      else
++         kk_dbg_add(KK_DBG_DRAW_PV_DIRECT, 1);
++   }
+    if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
+        geom || per_vertex_compute) {
+       /* Do a barrier here because the vertex shader is now executed as a
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c
+@@ -533,8 +533,43 @@
+          }
+       }
+    }
++}
++
++static void
++emit_draw_count_cull(nir_builder *b)
++{
++   nir_def *count_addr =
++      load_per_draw(b, 64, per_draw_offset(per_vertex_count_addr));
++   nir_def *has_count = nir_ine_imm(b, count_addr, 0);
++   nir_def *safe_addr =
++      nir_bcsel(b, has_count, count_addr, nir_load_per_draw_ptr_kk(b, 1, 64));
++   nir_def *draw_count = nir_bcsel(
++      b, has_count,
++      nir_build_load_global(b, 1, 32, safe_addr, .align_mul = 4u),
++      nir_imm_int(b, -1));
++   nir_def *draw_id = load_per_draw(b, 32, per_draw_offset(draw_id));
++   nir_push_if(b, nir_uge(b, draw_id, draw_count));
++   nir_store_output(b, nir_imm_vec4(b, 4.0f, 4.0f, 0.0f, 1.0f),
++                    nir_imm_int(b, 0), .base = 0u, .range = 1u,
++                    .write_mask = 0xf, .component = 0u,
++                    .src_type = nir_type_float32,
++                    .io_semantics.location = VARYING_SLOT_POS,
++                    .io_semantics.num_slots = 1u);
++   nir_pop_if(b, NULL);
+ }
+ 
++bool
++kk_nir_lower_vs_draw_count_cull(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   if (!(nir->info.outputs_written & VARYING_BIT_POS))
++      return nir_no_progress(impl);
++   nir_builder b = nir_builder_at(nir_after_impl(impl));
++   emit_draw_count_cull(&b);
++   nir_index_ssa_defs(impl);
++   return nir_progress(true, impl, nir_metadata_none);
++}
++
+ struct topology_values {
+    nir_def *points, *lines, *line_strip, *triangles, *triangle_strip,
+       *triangle_fan;
+@@ -750,6 +785,9 @@
+       };
+       nir_inline_function_impl(&b, templates[v], params, NULL);
+    }
++
++   emit_draw_count_cull(&b);
++
+    nir_remove_non_entrypoints(nir);
+    nir_index_ssa_defs(impl);
+ 
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h
+@@ -55,6 +55,7 @@
+                                        bool force, unsigned sample_count,
+                                        struct kk_per_vertex_map *map);
+ 
++bool kk_nir_lower_vs_draw_count_cull(nir_shader *vs);
+ bool kk_nir_lower_vs_per_vertex_outputs(nir_shader *vs,
+                                         const struct kk_per_vertex_map *map);
+ 
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1200,11 +1200,16 @@
+           * For the non-emulated path we need to subtract base_instance... */
+          NIR_PASS(_, nir, msl_nir_lower_instance_id);
+ 
++         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++         bool writes_memory = nir->info.writes_memory || nir->xfb_info;
+          bool progress = false;
+          NIR_PASS(progress, nir, kk_nir_lower_vs_per_vertex_outputs,
+                   per_vertex_map);
++         if (!progress && !writes_memory)
++            NIR_PASS(progress, nir, kk_nir_lower_vs_draw_count_cull);
+          if (progress)
+             shader->info.uses_per_draw_data = true;
++         shader->info.vs.per_vertex_count_cull = progress && !writes_memory;
+       }
+    } else if (stage == MESA_SHADER_TESS_CTRL) {
+       /* TODO_KOSMICKRISP: Poly lowering breaks with vectorized I/O less than
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -90,6 +90,7 @@
+          bool has_ds;
+          bool has_depth_write;
+          bool has_stencil_test;
++         bool per_vertex_count_cull;
+       } vs;
+ 
+       struct {

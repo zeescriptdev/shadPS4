@@ -1,0 +1,61 @@
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c
+index 8497032d5a6..3c7750cb7ba 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.c
+@@ -348,6 +348,20 @@ kk_nir_lower_fs_per_vertex_inputs(nir_shader *fs, nir_shader *prev, bool force,
+       }
+    }
+ 
++   NIR_PASS(_, fs, nir_opt_dce);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_input)
++            continue;
++         map->fs_components[io_location(intr, 0)] |=
++            BITFIELD_RANGE(nir_intrinsic_component(intr),
++                           intr->num_components);
++      }
++   }
++
+    map->active = true;
+    gather_flat_locations(impl, map);
+    if (map->buffer) {
+@@ -480,6 +494,23 @@ make_corner_template(nir_shader *nir, nir_function_impl *impl,
+                nir_intrinsic_set_io_semantics(intr, io);
+                nir_builder b = nir_builder_at(nir_before_instr(instr));
+                nir_src_rewrite(&intr->src[1], nir_imm_int(&b, 0));
++
++               unsigned component = nir_intrinsic_component(intr);
++               unsigned used = (nir_intrinsic_write_mask(intr) << component) &
++                               map->fs_components[io.location];
++               if (!used) {
++                  nir_instr_remove(instr);
++               } else {
++                  unsigned count = util_last_bit(used) - component;
++                  unsigned mask = (used >> component) & BITFIELD_MASK(count);
++                  if (count < intr->num_components) {
++                     nir_src_rewrite(&intr->src[0],
++                                     nir_trim_vector(&b, intr->src[0].ssa,
++                                                     count));
++                     intr->num_components = count;
++                  }
++                  nir_intrinsic_set_write_mask(intr, mask);
++               }
+             } else if (map->flat_locations & BITFIELD64_BIT(location)) {
+                nir_def *provoking = load_param(nir, instr, 1);
+                nir_builder b = nir_builder_at(nir_before_instr(instr));
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h
+index a8414752ade..7804a273b6b 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_per_vertex.h
+@@ -30,6 +30,7 @@ struct kk_per_vertex_map {
+    /* Smooth and noperspective slots replacing the barycentric built-ins, 0
+     * if unused. */
+    uint8_t barycentric_slot[2];
++   uint8_t fs_components[VARYING_SLOT_MAX];
+    /* Not enough free varying slots for the emulation: PerVertexKHR values go
+     * through a heap buffer instead, whose address is in buffer_slot, and the
+     * barycentrics are evaluated from the native ones at the pixel center. */

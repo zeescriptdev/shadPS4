@@ -1,0 +1,56 @@
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 4ab3a59b..82dd7a0d 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -859,7 +859,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+         } else {
+             const auto vsharp = desc.GetSharp(stage);
+             const u64 size =
+-                vsharp.base_address != 0 ? MappedSize(vsharp.base_address, vsharp.GetSize()) : 0;
++                vsharp.base_address == 0 ? 0
++                : desc.is_written        ? MappedSize(vsharp.base_address, vsharp.GetSize())
++                                         : MappedExtent(vsharp.base_address, vsharp.GetSize());
+             if (size == 0) {
+                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+             } else {
+@@ -1427,6 +1429,20 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
+     return std::min<u64>(size, it->upper() - addr);
+ }
+ 
++u64 Rasterizer::MappedExtent(VAddr addr, u64 size) {
++    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
++    const auto it = mapped_ranges.find(addr);
++    if (it == mapped_ranges.end()) {
++        return 0;
++    }
++    const VAddr end = addr + size;
++    auto last = it;
++    for (auto next = std::next(it); next != mapped_ranges.end() && next->lower() < end; ++next) {
++        last = next;
++    }
++    return std::min<u64>(size, last->upper() - addr);
++}
++
+ void Rasterizer::MapMemory(VAddr addr, u64 size) {
+     {
+         std::scoped_lock lock{mapped_ranges_mutex};
+@@ -1436,6 +1452,7 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
+ 
+ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+     page_manager.OnGpuMap(addr, size);
++    buffer_cache.InvalidateMemory(addr, size);
+ }
+ 
+ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 520b37f5..15c67396 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -76,6 +76,7 @@ public:
+     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
+     bool IsMapped(VAddr addr, u64 size);
+     u64 MappedSize(VAddr addr, u64 size);
++    u64 MappedExtent(VAddr addr, u64 size);
+     void MapMemory(VAddr addr, u64 size);
+     void RegisterMemory(VAddr addr, u64 size);
+     void UnmapMemory(VAddr addr, u64 size);

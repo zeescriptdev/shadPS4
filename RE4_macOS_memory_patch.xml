@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<Patch>
+    <TitleID>
+        <ID>CUSA33388</ID>
+    </TitleID>
+    <Metadata Title="Resident Evil 4" Name="macOS Memory Workaround" Notes="Moves RE Engine GPU virtual address ranges out of the macOS-reserved 0x1000000000-0x6FFFFFFFFF region (+0x8000000000, keeps low 39 address bits so engine range masks still match)." Author="zee" PatchVer="1.0" AppVer="01.00" AppElf="eboot.bin" isEnabled="true">
+        <PatchList>
+            <Line Type="byte" Address="0x7a7f8e9" Value="0xA0"/>
+            <Line Type="byte" Address="0x7a800cd" Value="0x9E"/>
+        </PatchList>
+    </Metadata>
+</Patch>
