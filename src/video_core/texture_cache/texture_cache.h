@@ -145,6 +145,18 @@ public:
         return gpu_dirty_log[position - gpu_dirty_base];
     }
 
+    [[nodiscard]] u64 EventPosition() const noexcept {
+        return event_base + event_log.size();
+    }
+
+    [[nodiscard]] u64 EventBase() const noexcept {
+        return event_base;
+    }
+
+    [[nodiscard]] std::pair<VAddr, VAddr> EventAt(u64 position) const {
+        return event_log[position - event_base];
+    }
+
     [[nodiscard]] u64 Epoch() const noexcept {
         return epoch.load(std::memory_order_relaxed);
     }
@@ -456,13 +468,24 @@ private:
     std::atomic<u64> epoch{0};
     u64 registration_epoch{0};
     struct GpuDirtyScan {
-        u64 signature{~0ull};
+        bool valid{};
         boost::container::small_vector<ImageId, 4> images;
     };
+    std::array<std::vector<std::pair<VAddr, size_t>>, 64> gpu_dirty_scan_buckets;
     absl::flat_hash_map<std::pair<VAddr, size_t>, GpuDirtyScan> gpu_dirty_scans;
     std::array<std::atomic<u64>, 4> epoch_sources{};
     std::array<u64, 64> bucket_epochs{};
     std::vector<ImageId> gpu_dirty_log;
+    std::vector<std::pair<VAddr, VAddr>> event_log;
+    u64 event_base{0};
+
+    void LogEvent(VAddr begin, VAddr end) {
+        if (event_log.size() >= (1u << 16)) {
+            event_base += event_log.size();
+            event_log.clear();
+        }
+        event_log.emplace_back(begin, end);
+    }
     u64 gpu_dirty_base{0};
     Common::LRUCache<Image> image_lru_cache;
     Common::LRUCache<Sampler> sampler_lru_cache;

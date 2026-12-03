@@ -310,6 +310,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     if (!image_ids.empty()) {
         ++epoch;
         ++epoch_sources[2];
+        LogEvent(pages_start, pages_end);
     }
     for (const auto image_id : image_ids) {
         Image& image = slot_images[image_id];
@@ -370,39 +371,55 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
 }
 
 void TextureCache::BumpBucketEpochs(VAddr addr, size_t size) {
+    const size_t span = std::max<size_t>(size, 1);
     const u64 first_bucket = addr >> 24;
-    const u64 last_bucket = (addr + std::max<size_t>(size, 1) - 1) >> 24;
+    const u64 last_bucket = (addr + span - 1) >> 24;
     for (u64 bucket = first_bucket; bucket <= last_bucket && bucket < first_bucket + 64; ++bucket) {
-        ++bucket_epochs[bucket & 63];
+        for (const auto& key : gpu_dirty_scan_buckets[bucket & 63]) {
+            if (key.first < addr + span && addr < key.first + std::max<size_t>(key.second, 1)) {
+                if (const auto it = gpu_dirty_scans.find(key); it != gpu_dirty_scans.end()) {
+                    it->second.valid = false;
+                }
+            }
+        }
     }
 }
 
 void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
-    const u64 first_bucket = addr >> 24;
-    const u64 last_bucket = (addr + std::max<size_t>(size, 1) - 1) >> 24;
-    u64 signature = 0;
-    for (u64 bucket = first_bucket; bucket <= last_bucket && bucket < first_bucket + 64; ++bucket) {
-        signature += bucket_epochs[bucket & 63];
+    const std::pair<VAddr, size_t> key{addr, size};
+    const auto [it, inserted] = gpu_dirty_scans.try_emplace(key);
+    auto& scan = it->second;
+    if (inserted) {
+        const u64 first_bucket = addr >> 24;
+        const u64 last_bucket = (addr + std::max<size_t>(size, 1) - 1) >> 24;
+        for (u64 bucket = first_bucket; bucket <= last_bucket && bucket < first_bucket + 64;
+             ++bucket) {
+            gpu_dirty_scan_buckets[bucket & 63].push_back(key);
+        }
     }
-    auto& scan = gpu_dirty_scans[std::pair<VAddr, size_t>{addr, size}];
     const auto hash_image = [&](Image& image) {
+        DbgProf::Count1(DbgProf::ScanImgs);
         if (image.gpu_hash == 0) {
-            // Read backing pages directly, without faulting through the guest readback path.
+            DbgProf::Scope prof_hash{DbgProf::HashImg};
+            DbgProf::Get().ns[DbgProf::HashKB].fetch_add(image.info.guest_size * 1000 / 1024,
+                                                          std::memory_order_relaxed);
             image.gpu_hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
         }
     };
-    if (scan.signature == signature) {
+    if (scan.valid) {
+        DbgProf::Count1(DbgProf::ScanHit);
         for (const ImageId image_id : scan.images) {
             hash_image(slot_images[image_id]);
         }
         return;
     }
+    DbgProf::Count1(DbgProf::ScanMiss);
     scan.images.clear();
     ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
         scan.images.push_back(image_id);
         hash_image(image);
     });
-    scan.signature = signature;
+    scan.valid = true;
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
@@ -464,6 +481,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
         new_info.UpdateSize();
         const auto new_image_id = slot_images.Insert(instance, runtime, slot_image_views, new_info);
+        DbgProf::Count1(DbgProf::RegRecreate);
         RegisterImage(new_image_id);
 
         // Inherit image usage
@@ -711,6 +729,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 if (!merged_image_id) {
                     merged_image_id =
                         slot_images.Insert(instance, runtime, slot_image_views, image_info);
+                    DbgProf::Count1(DbgProf::RegMerge);
                     RegisterImage(merged_image_id);
                     RefreshImage(slot_images[merged_image_id]);
                     TrackImage(merged_image_id);
@@ -727,6 +746,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     const auto new_image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
+    DbgProf::Count1(DbgProf::RegExpand);
     RegisterImage(new_image_id);
 
     auto& src_image = slot_images[image_id];
@@ -824,6 +844,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // Create and register a new image
     if (!image_id) {
         image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
+        DbgProf::Count1(DbgProf::RegNew);
         RegisterImage(image_id);
     }
 
@@ -1002,6 +1023,7 @@ void TextureCache::AssociateStencil(ImageId depth_id, const ImageInfo& depth_inf
         info.guest_size = depth_info.stencil_size;
         info.size = depth_info.size;
         stencil_id = slot_images.Insert(instance, runtime, slot_image_views, info);
+        DbgProf::Count1(DbgProf::RegStencil);
         RegisterImage(stencil_id);
     }
     Image& stencil_image = slot_images[stencil_id];
@@ -1104,6 +1126,8 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
 void TextureCache::RegisterImage(ImageId image_id) {
     ++epoch;
     ++epoch_sources[0];
+    LogEvent(slot_images[image_id].info.guest_address,
+             slot_images[image_id].info.guest_address + std::max<u64>(slot_images[image_id].info.guest_size, 1));
     BumpBucketEpochs(slot_images[image_id].info.guest_address, slot_images[image_id].info.guest_size);
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
@@ -1126,6 +1150,8 @@ void TextureCache::RegisterImage(ImageId image_id) {
 void TextureCache::UnregisterImage(ImageId image_id) {
     ++epoch;
     ++epoch_sources[1];
+    LogEvent(slot_images[image_id].info.guest_address,
+             slot_images[image_id].info.guest_address + std::max<u64>(slot_images[image_id].info.guest_size, 1));
     BumpBucketEpochs(slot_images[image_id].info.guest_address, slot_images[image_id].info.guest_size);
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
@@ -1282,6 +1308,7 @@ void TextureCache::GarbageCollectImages() {
         const auto image_id = slot_images.GetSlotId(image);
         if (download) {
             UntrackImage(image_id);
+            DbgProf::Count1(DbgProf::UnregGc);
             UnregisterImage(image_id);
             if (image.gpu_hash != 0) {
                 buffer_cache.ReadMemory(image.info.guest_address, image.info.guest_size, false,

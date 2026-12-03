@@ -53,6 +53,23 @@ enum Cat : u32 {
     ReadPacked,
     ReadDescriptor,
     ReadGuestFault,
+    RegNew,
+    RegRecreate,
+    RegMerge,
+    RegExpand,
+    RegStencil,
+    UnregGc,
+    ReadMemInval,
+    ReadMemOther,
+    ScanMiss,
+    ScanHit,
+    TblResolve,
+    TblWrite,
+    DlReal,
+    DlBytesKB,
+    HashImg,
+    HashKB,
+    ScanImgs,
     Count,
 };
 
@@ -66,6 +83,8 @@ inline constexpr std::array<const char*, Count> Names = {
     "BufAccessed", "InvalidateFromGpu", "TableTouch",
     "FinDlImages", "FinBufRead", "FinTexA", "FinTexB",
     "ReadPacked", "ReadDescr", "ReadGuestFault",
+    "RegNew", "RegRecreate", "RegMerge", "RegExpand", "RegStencil", "UnregGc",
+    "ReadMemInval", "ReadMemOther", "ScanMiss", "ScanHit", "TblResolve", "TblWrite", "DlReal", "DlBytesKB(as_ms)", "HashImg", "HashKB(as_ms)", "ScanImgs",
 };
 
 struct Counters {

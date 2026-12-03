@@ -178,6 +178,7 @@ bool Runtime::Transit(VideoCore::Image* image, VideoCore::Image::BackingImage* b
     const bool added = image_barriers.size() != prev_num_barriers;
     if (added && image->table_bound) {
         ++VideoCore::Image::table_epoch;
+        VideoCore::Image::LogTableLayout(image->image_uid);
     }
     return added;
 }

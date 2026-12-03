@@ -56,7 +56,14 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                      buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()},
-      submit_draw_interval{EmulatorSettings.GetSubmitDrawInterval()} {
+      submit_draw_interval{[] {
+          const char* env = std::getenv("SHADPS4_DBG_SUBMIT_INTERVAL");
+          if (env) {
+              return static_cast<u32>(std::strtoul(env, nullptr, 10));
+          }
+          const u32 configured = EmulatorSettings.GetSubmitDrawInterval();
+          return configured != 0 ? configured : 200u;
+      }()} {
     if (!EmulatorSettings.IsNullGPU()) {
         liverpool->BindRasterizer(this);
     }
@@ -207,6 +214,52 @@ std::atomic<u64> dbg_draw_count{0};
 std::atomic<u64> dbg_dispatch_count{0};
 std::atomic<u64> dbg_table_draw_count{0};
 std::atomic<s64> dbg_fps_last_ns{0};
+struct CsStat {
+    u64 count{};
+    u64 ns{};
+    u32 buffers{};
+    u32 written{};
+    u32 images{};
+    u64 dim{};
+    std::array<u64, 6> parts{};
+};
+constexpr std::array<DbgProf::Cat, 6> dbg_cs_cats = {DbgProf::MarkGpuDirty, DbgProf::BindBuffers,
+                                                      DbgProf::PrepareTextures, DbgProf::DispatchCall,
+                                                      DbgProf::Finish, DbgProf::GetPipeline};
+std::mutex dbg_cs_mutex;
+std::map<u64, CsStat> dbg_cs_stats;
+struct CsTimer {
+    u64 start{DbgProf::Enabled() ? DbgProf::Now() : 0};
+    const Shader::Info* info{};
+    std::array<u64, 6> before{};
+    CsTimer() {
+        if (start) {
+            for (size_t i = 0; i < before.size(); ++i) {
+                before[i] = DbgProf::Get().ns[dbg_cs_cats[i]].load(std::memory_order_relaxed);
+            }
+        }
+    }
+    ~CsTimer() {
+        if (!start || !info) {
+            return;
+        }
+        const u64 elapsed = DbgProf::Now() - start;
+        std::scoped_lock lock{dbg_cs_mutex};
+        auto& stat = dbg_cs_stats[info->pgm_hash];
+        ++stat.count;
+        stat.ns += elapsed;
+        stat.buffers = static_cast<u32>(info->buffers.size());
+        stat.written = 0;
+        for (const auto& buffer : info->buffers) {
+            stat.written += buffer.is_written;
+        }
+        stat.images = static_cast<u32>(info->images.size());
+        for (size_t i = 0; i < before.size(); ++i) {
+            const u64 after = DbgProf::Get().ns[dbg_cs_cats[i]].load(std::memory_order_relaxed);
+            stat.parts[i] += after >= before[i] ? after - before[i] : 0;
+        }
+    }
+};
 }
 
 static void DebugFpsTick() {
@@ -241,6 +294,25 @@ static void DebugFpsTick() {
                 }
                 line += fmt::format(" {}={:.2f}ms/{:.1f}", DbgProf::Names[c], ns / 1e6 / flips,
                                     calls / flips);
+            }
+            {
+                std::scoped_lock lock{dbg_cs_mutex};
+                std::vector<std::pair<u64, CsStat>> rows(dbg_cs_stats.begin(), dbg_cs_stats.end());
+                dbg_cs_stats.clear();
+                std::sort(rows.begin(), rows.end(),
+                          [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+                std::string cs_line;
+                for (size_t i = 0; i < rows.size() && i < 8; ++i) {
+                    const auto& [hash, stat] = rows[i];
+                    cs_line += fmt::format(
+                        " [{:#x} n={:.1f} ms={:.2f} buf={} wr={} img={} dirty={:.2f} bindbuf={:.2f} "
+                        "tex={:.2f} call={:.2f} finish={:.2f} getpipe={:.2f}]",
+                        hash, stat.count / flips, stat.ns / 1e6 / flips, stat.buffers, stat.written,
+                        stat.images, stat.parts[0] / 1e6 / flips, stat.parts[1] / 1e6 / flips,
+                        stat.parts[2] / 1e6 / flips, stat.parts[3] / 1e6 / flips,
+                        stat.parts[4] / 1e6 / flips, stat.parts[5] / 1e6 / flips);
+                }
+                LOG_WARNING(Render_Vulkan, "DBG cs/frame (shaders={}):{}", rows.size(), cs_line);
             }
             LOG_WARNING(Render_Vulkan,
                         "DBG prof (ms/frame,calls/frame, frames={:.0f}):{} rebuild_reason/frame: "
@@ -427,6 +499,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 void Rasterizer::DispatchDirect() {
     DbgProf::Scope prof_scope{DbgProf::Dispatch};
+    CsTimer cs_timer;
     ++dbg_dispatch_count;
     DebugFpsTick();
     RENDERER_TRACE;
@@ -444,6 +517,7 @@ void Rasterizer::DispatchDirect() {
     }
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+    cs_timer.info = &cs;
     if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
         return;
     }
@@ -1168,10 +1242,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         } else {
             const auto vsharp = desc.GetSharp(stage);
             std::optional<DbgProf::Scope> prof_mapped{std::in_place, DbgProf::MappedCalc};
-            const u64 clamped_size =
-                vsharp.base_address != 0 ? MappedSize(vsharp.base_address, vsharp.GetSize()) : 0;
-            const u64 extent_size =
-                vsharp.base_address != 0 ? MappedExtent(vsharp.base_address, vsharp.GetSize()) : 0;
+            const auto [clamped_size, extent_size] =
+                vsharp.base_address != 0
+                    ? MappedSizeAndExtent(vsharp.base_address, vsharp.GetSize())
+                    : std::pair<u64, u64>{0, 0};
             prof_mapped.reset();
             if (vsharp.base_address != 0) {
                 DebugLogMappedClamp(stage, vsharp.base_address, vsharp.GetSize(), clamped_size,
@@ -1433,9 +1507,48 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
         resolved.dirty_position = position;
         return true;
     };
+    u32 invalid_reason = 0;
+    const auto events_clean = [&]() {
+        const u64 event_end = texture_cache.EventPosition();
+        if (resolved.event_position != event_end) {
+            if (resolved.event_position < texture_cache.EventBase()) {
+                invalid_reason = 3;
+                return false;
+            }
+            for (u64 at = resolved.event_position; at < event_end; ++at) {
+                const auto [begin, end] = texture_cache.EventAt(at);
+                if (begin >= resolved.range_hi || end <= resolved.range_lo) {
+                    continue;
+                }
+                for (const auto& range : resolved.ranges) {
+                    if (begin < range.second && range.first < end) {
+                        invalid_reason = 3;
+                        return false;
+                    }
+                }
+            }
+        }
+        const u64 layout_end = VideoCore::Image::table_layout_base +
+                               VideoCore::Image::table_layout_log.size();
+        if (resolved.layout_position != layout_end) {
+            if (resolved.layout_position < VideoCore::Image::table_layout_base) {
+                invalid_reason = 4;
+                return false;
+            }
+            for (u64 at = resolved.layout_position; at < layout_end; ++at) {
+                if (resolved.image_uids.contains(
+                        VideoCore::Image::table_layout_log[at - VideoCore::Image::table_layout_base])) {
+                    invalid_reason = 4;
+                    return false;
+                }
+            }
+        }
+        resolved.event_position = event_end;
+        resolved.layout_position = layout_end;
+        return true;
+    };
     if (resolved.set && generation != ~0ull && resolved.generation == generation &&
-        resolved.texture_epoch == texture_cache.Epoch() &&
-        resolved.layout_epoch == VideoCore::Image::table_epoch && refresh_dirty()) {
+        events_clean() && refresh_dirty()) {
         if (resolved.frame != frame) {
             DbgProf::Scope prof_touch{DbgProf::TableTouch};
             for (const auto image_id : resolved.images) {
@@ -1450,15 +1563,15 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
     if (DbgProf::Enabled()) {
         const u32 reason = !resolved.set ? 0
                            : generation == ~0ull || resolved.generation != generation ? 1
-                           : false                                                     ? 2
-                           : resolved.texture_epoch != texture_cache.Epoch()           ? 3
-                                                                                       : 4;
+                           : invalid_reason != 0                                        ? invalid_reason
+                                                                                       : 2;
         ++dbg_rebuild_reason[reason];
     }
     const u64 dirty_position_at_start = texture_cache.GpuDirtyPosition();
     const u32 extent = stage.TableExtent(image_desc);
     const u32 image_idx = static_cast<u32>(&image_desc - stage.images.data());
     const AmdGpu::Image representative = image_desc.GetSharp(stage);
+    std::optional<DbgProf::Scope> prof_resolve{std::in_place, DbgProf::TblResolve};
     table_entries.resize(extent);
     for (u32 i = 0; i < extent; ++i) {
         ResolveImageBinding(stage, image_desc, image_idx, i, representative, table_entries[i]);
@@ -1473,6 +1586,7 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
     }
     table_infos.resize(count, vk::DescriptorImageInfo{VK_NULL_HANDLE, VK_NULL_HANDLE,
                                                       vk::ImageLayout::eGeneral});
+    prof_resolve.reset();
 
     if (!resolved.data || generation == ~0ull || resolved.data_generation != generation) {
         const u64 bytes = u64{count} * 8 * sizeof(u32);
@@ -1492,6 +1606,7 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
         resolved.data_generation = generation;
     }
 
+    std::optional<DbgProf::Scope> prof_write{std::in_place, DbgProf::TblWrite};
     const vk::DescriptorSet set = heap.AllocateTableSet(count);
     const vk::DescriptorBufferInfo record_info{resolved.data->Handle(), 0,
                                                u64{count} * 8 * sizeof(u32)};
@@ -1514,6 +1629,7 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
         },
     }};
     instance.GetDevice().updateDescriptorSets(writes, {});
+    prof_write.reset();
     if (resolved.set) {
         pending_table_frees.push_back({scheduler.CurrentTick(), resolved.count, resolved.set});
     }
@@ -1526,10 +1642,30 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
     resolved.images.clear();
     resolved.image_set.clear();
     resolved.dirty_position = dirty_position_at_start;
+    resolved.event_position = texture_cache.EventPosition();
+    resolved.layout_position = VideoCore::Image::table_layout_base +
+                               VideoCore::Image::table_layout_log.size();
+    resolved.ranges.clear();
+    resolved.image_uids.clear();
+    resolved.range_lo = ~VAddr{0};
+    resolved.range_hi = 0;
+    const auto add_range = [&](VAddr begin, u64 size) {
+        const VAddr end = begin + std::max<u64>(size, 1);
+        if (!resolved.ranges.empty() && resolved.ranges.back() == std::pair<VAddr, VAddr>{begin, end}) {
+            return;
+        }
+        resolved.ranges.emplace_back(begin, end);
+        resolved.range_lo = std::min(resolved.range_lo, begin);
+        resolved.range_hi = std::max(resolved.range_hi, end);
+    };
     for (const auto& entry : table_entries) {
         if (entry.image_id) {
             resolved.images.push_back(entry.image_id);
             resolved.image_set.insert(entry.image_id);
+            const auto& image = texture_cache.GetImage(entry.image_id);
+            resolved.image_uids.insert(image.image_uid);
+            add_range(image.info.guest_address, image.info.guest_size);
+            add_range(entry.desc.info.guest_address, entry.desc.info.guest_size);
         }
     }
 
@@ -1974,6 +2110,20 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
     return std::min<u64>(size, it->upper() - addr);
 }
 
+std::pair<u64, u64> Rasterizer::MappedSizeAndExtent(VAddr addr, u64 size) {
+    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    const u64 generation = mapped_generation.load(std::memory_order_relaxed);
+    auto& entry = mapped_cache[((addr >> 4) ^ (size * 0x9E3779B97F4A7C15ull >> 40)) &
+                               (mapped_cache.size() - 1)];
+    if (entry.generation == generation && entry.addr == addr && entry.size == size) {
+        return {entry.clamped, entry.extent};
+    }
+    const u64 clamped = MappedSize(addr, size);
+    const u64 extent = MappedExtent(addr, size);
+    entry = {addr, size, generation, clamped, extent};
+    return {clamped, extent};
+}
+
 u64 Rasterizer::MappedExtent(VAddr addr, u64 size) {
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     const auto it = mapped_ranges.find(addr);
@@ -2018,6 +2168,7 @@ void Rasterizer::DebugLogMappedClamp(const Shader::Info& stage, VAddr base, u64 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};
+        mapped_generation.fetch_add(1, std::memory_order_relaxed);
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
     }
 }
@@ -2032,6 +2183,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     liverpool->SendCommand<true>([this, addr, size] { texture_cache.UnmapMemory(addr, size); });
     {
         std::scoped_lock lock{mapped_ranges_mutex};
+        mapped_generation.fetch_add(1, std::memory_order_relaxed);
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
     }
 }

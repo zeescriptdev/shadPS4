@@ -134,7 +134,16 @@ void BufferCache::UnmarkRegionAsGpuModified(VAddr device_addr, u64 size, bool is
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool async,
                              bool assume_locks) {
-    const auto flush_request = [this, device_addr, size, is_write, async] {
+    const auto flush_request = [this, device_addr, size, is_write, async, assume_locks] {
+        DbgProf::Count1(is_write ? DbgProf::ReadMemInval : DbgProf::ReadMemOther);
+        if (DbgProf::Enabled()) {
+            static std::atomic<u32> logged{0};
+            if (logged.fetch_add(1) < 60) {
+                LOG_WARNING(Render_Vulkan,
+                            "DBG readmem addr={:#x} size={:#x} write={} async={} locks={}",
+                            device_addr, size, is_write, async, assume_locks);
+            }
+        }
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -182,6 +191,16 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     });
     if (total_size_bytes == 0) {
         return;
+    }
+    if (DbgProf::Enabled()) {
+        DbgProf::Count1(DbgProf::DlReal);
+        DbgProf::Get().ns[DbgProf::DlBytesKB].fetch_add(total_size_bytes * 1000 / 1024,
+                                                         std::memory_order_relaxed);
+        static std::atomic<u32> dl_logged{0};
+        if (dl_logged.fetch_add(1) % 64 == 0) {
+            LOG_WARNING(Render_Vulkan, "DBG download addr={:#x} size={:#x} bytes={:#x} copies={}",
+                        device_addr, size, total_size_bytes, copies.size());
+        }
     }
     const auto download =
         staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 16, async);

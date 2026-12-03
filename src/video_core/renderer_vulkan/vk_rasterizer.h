@@ -80,6 +80,7 @@ public:
     bool IsMapped(VAddr addr, u64 size);
     u64 MappedSize(VAddr addr, u64 size);
     u64 MappedExtent(VAddr addr, u64 size);
+    std::pair<u64, u64> MappedSizeAndExtent(VAddr addr, u64 size);
     void DebugLogMappedClamp(const Shader::Info& stage, VAddr base, u64 vsharp_size,
                              u64 clamped, u64 extent);
     void MapMemory(VAddr addr, u64 size);
@@ -159,6 +160,15 @@ private:
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
     Common::SxLock mapped_ranges_mutex;
+    std::atomic<u64> mapped_generation{1};
+    struct MappedCacheEntry {
+        VAddr addr{};
+        u64 size{};
+        u64 generation{};
+        u64 clamped{};
+        u64 extent{};
+    };
+    std::array<MappedCacheEntry, 1024> mapped_cache{};
     PipelineCache pipeline_cache;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
@@ -199,6 +209,12 @@ private:
         u64 frame{~0ull};
         u64 texture_epoch{~0ull};
         u64 layout_epoch{~0ull};
+        u64 event_position{};
+        u64 layout_position{};
+        VAddr range_lo{~VAddr{0}};
+        VAddr range_hi{0};
+        std::vector<std::pair<VAddr, VAddr>> ranges;
+        absl::flat_hash_set<u64> image_uids;
         std::vector<VideoCore::ImageId> images;
         absl::flat_hash_set<VideoCore::ImageId> image_set;
         u64 dirty_position{};

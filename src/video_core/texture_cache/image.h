@@ -5,6 +5,7 @@
 
 #include <mutex>
 #include <optional>
+#include <vector>
 
 #include "common/enum.h"
 #include "common/incremental_id.h"
@@ -207,6 +208,15 @@ public:
     } binding{};
     bool table_bound{};
     static inline u64 table_epoch{};
+    static inline std::vector<u64> table_layout_log;
+    static inline u64 table_layout_base{};
+    static void LogTableLayout(u64 uid) {
+        if (table_layout_log.size() >= (1u << 16)) {
+            table_layout_base += table_layout_log.size();
+            table_layout_log.clear();
+        }
+        table_layout_log.push_back(uid);
+    }
 
 private:
     static Common::IncrementalIdProvider<u64> global_image_uid;
