@@ -1315,8 +1315,16 @@ void Rasterizer::ResolveImageBinding(const Shader::Info& stage,
             if (reported.insert({stage.pgm_hash, image_idx}).second) {
                 LOG_WARNING(Render_Vulkan,
                             "Incompatible image descriptor array element {} in shader {:#x} "
-                            "resource {}, further mismatches are not reported",
-                            i, stage.pgm_hash, image_idx);
+                            "resource {} (view {} vs {}, int {} vs {}, conv {} vs {}, fmt {} vs {}), "
+                            "further mismatches are not reported",
+                            i, stage.pgm_hash, image_idx,
+                            static_cast<int>(tsharp.GetViewType(image_desc.is_array)),
+                            static_cast<int>(representative.GetViewType(image_desc.is_array)),
+                            AmdGpu::IsInteger(num_fmt),
+                            AmdGpu::IsInteger(representative.GetNumberFmt()),
+                            static_cast<int>(tsharp.GetNumberConversion()),
+                            static_cast<int>(representative.GetNumberConversion()),
+                            static_cast<int>(data_fmt), static_cast<int>(representative.GetDataFmt()));
             }
             out.image_id = {};
             return;

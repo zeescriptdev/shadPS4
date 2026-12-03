@@ -203,6 +203,7 @@ struct HwFragmentRuntimeInfo {
     u32 num_inputs;
     std::array<PsInput, 32> inputs;
     std::array<PsColorBuffer, MaxColorBuffers> color_buffers;
+    std::array<u8, MaxColorBuffers> export_to_cb;
     AmdGpu::ShaderExportFormat z_export_format : 4;
     u32 num_samples : 8;
     u32 mrtz_mask : 4;
@@ -225,6 +226,7 @@ struct HwFragmentRuntimeInfo {
 
     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
         return std::ranges::equal(color_buffers, other.color_buffers) &&
+               export_to_cb == other.export_to_cb &&
                en_flags == other.en_flags && addr_flags == other.addr_flags &&
                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
                num_samples == other.num_samples && mrtz_mask == other.mrtz_mask &&

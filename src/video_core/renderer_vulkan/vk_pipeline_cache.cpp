@@ -250,6 +250,33 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
                 .default_value = u16(ps_inputs[i].default_value),
             };
         }
+        std::array<u8, Shader::MaxColorBuffers> export_to_cb;
+        std::array<u8, Shader::MaxColorBuffers> cb_to_export;
+        for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
+            export_to_cb[i] = static_cast<u8>(i);
+            cb_to_export[i] = static_cast<u8>(i);
+        }
+        {
+            std::array<u8, Shader::MaxColorBuffers> export_slots;
+            std::array<u8, Shader::MaxColorBuffers> enabled_cbs;
+            u32 num_slots = 0;
+            u32 num_cbs = 0;
+            for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
+                if (regs.color_export_format.GetFormat(i) != AmdGpu::ShaderExportFormat::Zero) {
+                    export_slots[num_slots++] = static_cast<u8>(i);
+                }
+                if (regs.color_shader_mask.GetMask(i) != 0) {
+                    enabled_cbs[num_cbs++] = static_cast<u8>(i);
+                }
+            }
+            if (num_slots != 0 && num_slots == num_cbs) {
+                for (u32 i = 0; i < num_slots; i++) {
+                    export_to_cb[export_slots[i]] = enabled_cbs[i];
+                    cb_to_export[enabled_cbs[i]] = export_slots[i];
+                }
+            }
+        }
+        info.hw.fs.export_to_cb = export_to_cb;
         for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
             const auto& col_buf = regs.color_buffers[i];
             const auto data_format = col_buf.GetDataFmt();
@@ -267,7 +294,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
                 .swizzle = col_buf.Swizzle().raw,
                 .num_class = u16(AmdGpu::GetNumberClass(num_format)),
                 .num_conversion = u16(col_buf.GetNumberConversion()),
-                .export_format = u16(regs.color_export_format.GetFormat(i)),
+                .export_format = u16(regs.color_export_format.GetFormat(cb_to_export[i])),
                 .blend_self_scale =
                     !col_buf.info.blend_bypass && regs.blend_control[i].NeedsSelfScale(),
                 .needs_unorm_fixup = needs_unorm_fixup,
@@ -689,6 +716,22 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 }
             }
             LOG_WARNING(Render_Vulkan, "DBG pipeline {:#x}:{}", pipeline_hash, stages);
+            const auto& dbg_regs = liverpool->regs;
+            std::string cbs;
+            for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+                const auto& col_buf = dbg_regs.color_buffers[cb];
+                if (!col_buf) {
+                    continue;
+                }
+                cbs += fmt::format(
+                    " [cb{} addr={:#x} df={} nf={} exp={} tmask={:#x} smask={:#x}]", cb,
+                    col_buf.Address(), static_cast<int>(col_buf.GetDataFmt()),
+                    static_cast<int>(col_buf.GetNumberFmt()),
+                    static_cast<int>(dbg_regs.color_export_format.GetFormat(cb)),
+                    dbg_regs.color_target_mask.GetMask(cb), dbg_regs.color_shader_mask.GetMask(cb));
+            }
+            LOG_WARNING(Render_Vulkan, "DBG pipeline cb {:#x} mrt_mask={:#x}{}", pipeline_hash,
+                        graphics_key.mrt_mask, cbs);
         }
 
         DebugCapturePipeline(false);

@@ -122,7 +122,6 @@ void Translator::ExportAlphaToMask(const IR::U32& level) {
 void Translator::ExportRenderTarget(const GcnInst& inst) {
     const auto& exp = inst.control.exp;
     const IR::Attribute mrt{exp.target};
-    info.mrt_mask |= 1u << static_cast<u8>(mrt);
     static const char* const dbg_index_mode = std::getenv("SHADPS4_DBG_INDEX_COLOR");
     if (dbg_index_mode && info.hw_stage == HwStage::Fragment &&
         mrt == IR::Attribute::RenderTarget0 &&
@@ -131,7 +130,12 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
     }
 
     // Dual source blending uses MRT1 for exporting src1
-    u32 color_buffer_idx = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
+    const u32 export_slot = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
+    u32 color_buffer_idx = export_slot < runtime_info.hw.fs.export_to_cb.size()
+                               ? runtime_info.hw.fs.export_to_cb[export_slot]
+                               : export_slot;
+    const IR::Attribute target{static_cast<u32>(IR::Attribute::RenderTarget0) + color_buffer_idx};
+    info.mrt_mask |= 1u << color_buffer_idx;
     if (runtime_info.hw.fs.dual_source_blending && mrt == IR::Attribute::RenderTarget1) {
         color_buffer_idx = 0;
     }
@@ -187,8 +191,8 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
     static const char* const dbg_shader_id = std::getenv("SHADPS4_DBG_SHADER_ID");
     const bool dbg_replace =
         dbg_shader_id && info.hw_stage == HwStage::Fragment &&
-        ((dbg_shader_id[0] == '1' && mrt == IR::Attribute::RenderTarget1) ||
-         (dbg_shader_id[0] == '2' && mrt == IR::Attribute::RenderTarget0));
+        ((dbg_shader_id[0] == '1' && target == IR::Attribute::RenderTarget1) ||
+         (dbg_shader_id[0] == '2' && target == IR::Attribute::RenderTarget0));
     const auto dbg_color = DbgShaderIdColor(info.pgm_hash);
     const auto dbg_linear = [](u8 byte) {
         const float c = byte / 255.0f;
@@ -211,7 +215,7 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
             // FIXME: Fix-up for GPUs where float-to-unorm rounding is off from expected.
             converted = ir.FPSub(converted, ir.Imm32(1.f / 127500.f));
         }
-        ir.SetAttribute(mrt, converted, i);
+        ir.SetAttribute(target, converted, i);
     }
 }
 
