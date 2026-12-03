@@ -13,8 +13,9 @@ COLUMNS = [
     "time", "label", "build", "extra_env", "status", "exit_code", "crash_reports",
     "load_top_at_start", "pad_attaches", "first_frame_s", "title_n", "title_fps_median",
     "game_n", "game_fps_median", "game_fps_min", "game_seconds_below_5", "longest_gap_s",
-    "gpu_title_avg", "gpu_game_avg", "run_dir",
+    "gpu_title_avg", "gpu_game_avg", "run_dir", "autopress",
 ]
+DEFAULT_AUTOPRESS = "cross,cross,triangle,circle,cross,cross,cross,cross,cross,cross:2000"
 TITLE_NEED = int(os.environ.get("MEASURE_TITLE_S", "30"))
 GAME_NEED = int(os.environ.get("MEASURE_GAME_S", "60"))
 MAX_RUN = int(os.environ.get("MEASURE_MAX_RUN", "240"))
@@ -91,10 +92,21 @@ def screenshot(pid, path):
 def write_row(out_dir, row):
     table = os.path.join(out_dir, "table.tsv")
     new = not os.path.exists(table)
+    cols = COLUMNS
+    if not new:
+        try:
+            with open(table) as handle:
+                header = handle.readline().rstrip("\n").split("\t")
+        except OSError:
+            header = COLUMNS
+        if header != COLUMNS:
+            cols = [col for col in header if col in COLUMNS] or COLUMNS
+            if cols != COLUMNS:
+                print("warning: table.tsv has an older header; row written with its columns only (no autopress)")
     with open(table, "a") as handle:
         if new:
             handle.write("\t".join(COLUMNS) + "\n")
-        handle.write("\t".join(str(row.get(col, "")) for col in COLUMNS) + "\n")
+        handle.write("\t".join(str(row.get(col, "")) for col in cols) + "\n")
     print(" | ".join(f"{col}={row.get(col, '')}" for col in COLUMNS))
 
 
@@ -134,7 +146,8 @@ def main():
 
     env = dict(os.environ)
     env.setdefault("SHADPS4_DBG_FPS", "1")
-    env.setdefault("SHADPS4_DBG_AUTOPRESS", "cross,cross,triangle:1500")
+    env.setdefault("SHADPS4_DBG_AUTOPRESS", DEFAULT_AUTOPRESS)
+    row["autopress"] = env["SHADPS4_DBG_AUTOPRESS"]
     env.setdefault("AGENT_RUN_MAX_WAIT", "180")
     for item in extra:
         key, value = item.split("=", 1)

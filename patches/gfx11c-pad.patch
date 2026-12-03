@@ -1,0 +1,193 @@
+From 45cf987764aaec9e6822b2d3f1762ce4c78185f2 Mon Sep 17 00:00:00 2001
+From: zeescriptdev <zeeshan111100@gmail.com>
+Date: Thu, 3 Dec 2026 23:31:16 +0530
+Subject: [PATCH] Ignore events from unknown gamepads instead of asserting; add
+ SHADPS4_DBG_PAD logging
+
+---
+ src/input/controller.cpp    | 38 ++++++++++++++++++++++++++++++++++++-
+ src/input/input_handler.cpp | 13 +++++++++++--
+ src/sdl_window.cpp          | 32 +++++++++++++++++++++++++------
+ 3 files changed, 74 insertions(+), 9 deletions(-)
+
+diff --git a/src/input/controller.cpp b/src/input/controller.cpp
+index c3a9c56d..2c8013ee 100644
+--- a/src/input/controller.cpp
++++ b/src/input/controller.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+ #include <unordered_set>
+@@ -269,6 +270,14 @@ bool GameController::SetVibration(u8 smallMotor, u8 largeMotor) {
+ 
+ static bool is_first_check = true;
+ 
++static bool DebugPadEnabled() {
++    static const bool enabled = [] {
++        const char* v = std::getenv("SHADPS4_DBG_PAD");
++        return v != nullptr && std::strcmp(v, "1") == 0;
++    }();
++    return enabled;
++}
++
+ void GameControllers::TryOpenSDLControllers() {
+     using namespace Libraries::UserService;
+     int controller_count;
+@@ -292,6 +301,11 @@ void GameControllers::TryOpenSDLControllers() {
+                 }
+             }
+             if (!still_connected) {
++                if (DebugPadEnabled()) {
++                    const char* name = SDL_GetGamepadName(pad);
++                    LOG_INFO(Input, "DBG_PAD disconnect: slot {} id {} name \"{}\"", i, id,
++                             name ? name : "(null)");
++                }
+                 SDL_CloseGamepad(pad);
+                 controllers[i]->DisconnectController();
+                 controllers[i]->user_id = -1;
+@@ -356,16 +370,38 @@ void GameControllers::TryOpenSDLControllers() {
+             UserManagement.LoginUser(u, 1);
+         }
+     }
++    if (DebugPadEnabled() && new_joysticks != nullptr) {
++        for (int j = 0; j < controller_count; j++) {
++            const SDL_JoystickID id = new_joysticks[j];
++            const char* name = SDL_GetGamepadNameForID(id);
++            char guid_str[33] = {};
++            SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid_str, sizeof(guid_str));
++            int slot = -1;
++            for (int i = 0; i < 5; i++) {
++                SDL_Gamepad* pad = controllers[i]->m_sdl_gamepad;
++                if (pad != nullptr && SDL_GetGamepadID(pad) == id) {
++                    slot = i;
++                    break;
++                }
++            }
++            LOG_INFO(Input, "DBG_PAD device: id {} name \"{}\" guid {} slot {}", id,
++                     name ? name : "(null)", guid_str, slot);
++        }
++    }
+     SDL_free(new_joysticks);
+ }
+ u8 GameControllers::GetGamepadIndexFromJoystickId(SDL_JoystickID id) {
+     auto g = SDL_GetGamepadFromID(id);
+-    ASSERT(g != nullptr);
++    if (g == nullptr) {
++        LOG_WARNING(Input, "unknown gamepad, ignored (joystick id {})", id);
++        return -1;
++    }
+     for (int i = 0; i < 5; i++) {
+         if (controllers[i]->m_sdl_gamepad == g) {
+             return i;
+         }
+     }
++    LOG_WARNING(Input, "unknown gamepad, ignored (joystick id {})", id);
+     // LOG_TRACE(Input, "Gamepad index: {}", index);
+     return -1;
+ }
+diff --git a/src/input/input_handler.cpp b/src/input/input_handler.cpp
+index cf2057d8..58332b63 100644
+--- a/src/input/input_handler.cpp
++++ b/src/input/input_handler.cpp
+@@ -646,6 +646,7 @@ u32 GetMouseWheelEvent(const SDL_Event& event) {
+ 
+ InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e) {
+     u8 gamepad = 1;
++    u8 pad_index = 0;
+     switch (e.type) {
+     case SDL_EVENT_KEY_DOWN:
+     case SDL_EVENT_KEY_UP:
+@@ -660,11 +661,19 @@ InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e) {
+                           e.type == SDL_EVENT_MOUSE_WHEEL, 0);
+     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+     case SDL_EVENT_GAMEPAD_BUTTON_UP:
+-        gamepad = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gbutton.which) + 1;
++        pad_index = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gbutton.which);
++        if (pad_index >= 5) {
++            return InputEvent(InputID(InputType::Count, SDL_UNMAPPED, 0));
++        }
++        gamepad = pad_index + 1;
+         return InputEvent({InputType::Controller, (u32)e.gbutton.button, gamepad}, e.gbutton.down,
+                           0);
+     case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+-        gamepad = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gaxis.which) + 1;
++        pad_index = ControllerOutput::controllers.GetGamepadIndexFromJoystickId(e.gaxis.which);
++        if (pad_index >= 5) {
++            return InputEvent(InputID(InputType::Count, SDL_UNMAPPED, 0));
++        }
++        gamepad = pad_index + 1;
+         return InputEvent({InputType::Axis, (u32)e.gaxis.axis, gamepad}, true, e.gaxis.value / 256);
+     default:
+         return InputEvent();
+diff --git a/src/sdl_window.cpp b/src/sdl_window.cpp
+index a7d36502..68dc3515 100644
+--- a/src/sdl_window.cpp
++++ b/src/sdl_window.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <SDL3/SDL_events.h>
+ #include <SDL3/SDL_hints.h>
+ #include <SDL3/SDL_init.h>
+@@ -402,7 +404,21 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
+     }
+ }
+ 
++static bool DebugPadEnabled() {
++    static const bool enabled = [] {
++        const char* v = std::getenv("SHADPS4_DBG_PAD");
++        return v != nullptr && std::strcmp(v, "1") == 0;
++    }();
++    return enabled;
++}
++
+ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
++    if (DebugPadEnabled() && (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
++                              event->type == SDL_EVENT_GAMEPAD_BUTTON_UP)) {
++        LOG_INFO(Input, "DBG_PAD button: id {} button {} down {} slot {}", event->gbutton.which,
++                 event->gbutton.button, event->gbutton.down,
++                 controllers.GetGamepadIndexFromJoystickId(event->gbutton.which));
++    }
+     bool input_down = event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
+                       event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+     Input::InputEvent input_event = Input::InputBinding::GetInputEventFromSDLEvent(*event);
+@@ -411,8 +427,10 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
+     // as it would break the entire touchpad handling
+     // You can still bind other things to it though
+     if (event->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
+-        controllers[controllers.GetGamepadIndexFromJoystickId(event->gbutton.which)]->Button(
+-            OrbisPadButtonDataOffset::TouchPad, input_down);
++        const u8 touch_button_pad = controllers.GetGamepadIndexFromJoystickId(event->gbutton.which);
++        if (touch_button_pad < 5) {
++            controllers[touch_button_pad]->Button(OrbisPadButtonDataOffset::TouchPad, input_down);
++        }
+         return;
+     }
+ 
+@@ -440,10 +458,12 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
+     case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
+     case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
+     case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
+-        controllers[controllers.GetGamepadIndexFromJoystickId(event->gtouchpad.which)]
+-            ->SetTouchpadState(event->gtouchpad.finger,
+-                               event->type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP, event->gtouchpad.x,
+-                               event->gtouchpad.y);
++        gamepad = controllers.GetGamepadIndexFromJoystickId(event->gtouchpad.which);
++        if (gamepad < 5) {
++            controllers[gamepad]->SetTouchpadState(event->gtouchpad.finger,
++                                                   event->type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
++                                                   event->gtouchpad.x, event->gtouchpad.y);
++        }
+         return;
+     default:
+         break;
+-- 
+2.54.0 (Apple Git-157)
+
