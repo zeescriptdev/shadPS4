@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -161,7 +162,7 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 
     it.value() =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                          compute_key, *infos[0], modules[0], sdata, true);
+                                          compute_key, *infos[0], modules[0], sdata, true, compiler.get());
 
     infos.fill(nullptr);
     modules.fill(nullptr);
@@ -236,7 +237,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
 
     it.value() = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
-        runtime_infos, fetch_shader, modules, sdata, true);
+        runtime_infos, fetch_shader, modules, sdata, true, compiler.get(), 0);
 
     infos.fill(nullptr);
     modules.fill(nullptr);
@@ -305,6 +306,7 @@ void PipelineCache::WarmUp() {
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
         return;
     }
+    const auto warmup_start = std::chrono::steady_clock::now();
 
     Storage::DataBase::Instance().Open();
 
@@ -369,6 +371,13 @@ void PipelineCache::WarmUp() {
         });
 
     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
+    if (PipeStats::Enabled()) {
+        LOG_WARNING(Render, "DBG pipe warmup: {} of {} pipelines enqueued in {:.0f} ms",
+                    num_pipelines, num_total_pipelines,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              warmup_start)
+                        .count());
+    }
     if (num_total_pipelines > num_pipelines) {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     num_total_pipelines - num_pipelines);

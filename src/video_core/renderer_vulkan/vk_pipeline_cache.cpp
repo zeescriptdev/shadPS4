@@ -3,6 +3,7 @@
 
 #include "video_core/dbg_prof.h"
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <filesystem>
 #include <cstdlib>
@@ -402,23 +403,282 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .fast_shader_math = EmulatorSettings.IsFastShaderMath(),
         .support_bda = instance_.IsBufferDeviceAddressSupported(),
     };
-    WarmUp();
-
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+    const auto initial_data = LoadVkPipelineCacheData();
+    const vk::PipelineCacheCreateInfo cache_info = {
+        .initialDataSize = initial_data.size(),
+        .pInitialData = initial_data.empty() ? nullptr : initial_data.data(),
+    };
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_info);
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+
+    u32 num_workers = 4;
+    if (const char* env = std::getenv("SHADPS4_PIPE_WORKERS")) {
+        num_workers = static_cast<u32>(std::clamp(std::atoi(env), 0, 16));
+    }
+    if (const char* env = std::getenv("SHADPS4_PIPE_WAIT_US")) {
+        pipe_wait_per_frame_ns = static_cast<s64>(std::max(0, std::atoi(env))) * 1000;
+    }
+    if (num_workers != 0) {
+        compiler = std::make_unique<PipelineCompiler>(num_workers);
+    }
+    LOG_INFO(Render_Vulkan, "Pipeline compiler workers: {}, per-frame wait budget {} us",
+             num_workers, pipe_wait_per_frame_ns / 1000);
+    WarmUp();
 }
 
-PipelineCache::~PipelineCache() = default;
+PipelineCache::~PipelineCache() {
+    if (compiler) {
+        compiler->Shutdown();
+    }
+    SaveVkPipelineCacheData();
+}
+
+static std::filesystem::path VkPipelineCachePath() {
+    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "vk_pipeline_cache.bin";
+}
+
+namespace {
+constexpr u32 VkCacheMagic = 0x43504b56;
+constexpr u32 VkCacheVersion = 1;
+struct VkCacheHeader {
+    u32 magic;
+    u32 version;
+    u64 payload_size;
+    u64 payload_hash;
+    u8 pipeline_cache_uuid[VK_UUID_SIZE];
+    u32 vendor_id;
+    u32 device_id;
+    u32 driver_version;
+    u32 reserved;
+};
+} // namespace
+
+std::vector<u8> PipelineCache::LoadVkPipelineCacheData() {
+    if (std::getenv("SHADPS4_PIPE_NO_VKCACHE")) {
+        return {};
+    }
+    try {
+        const auto path = VkPipelineCachePath();
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) {
+            LOG_INFO(Render_Vulkan, "VkPipelineCache: no saved data");
+            return {};
+        }
+        const auto file_size = std::filesystem::file_size(path, ec);
+        if (ec || file_size < sizeof(VkCacheHeader) || file_size > (1ull << 31)) {
+            LOG_WARNING(Render_Vulkan, "VkPipelineCache: saved file has bad size, ignoring");
+            return {};
+        }
+        std::ifstream in(path, std::ios::binary);
+        std::vector<u8> blob(file_size);
+        if (!in.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(file_size))) {
+            LOG_WARNING(Render_Vulkan, "VkPipelineCache: short read, ignoring");
+            return {};
+        }
+        VkCacheHeader header{};
+        std::memcpy(&header, blob.data(), sizeof(header));
+        const auto props = instance.GetPhysicalDevice().getProperties();
+        if (header.magic != VkCacheMagic || header.version != VkCacheVersion ||
+            header.payload_size != file_size - sizeof(VkCacheHeader)) {
+            LOG_WARNING(Render_Vulkan, "VkPipelineCache: wrong magic, version or size, ignoring");
+            return {};
+        }
+        if (header.vendor_id != props.vendorID || header.device_id != props.deviceID ||
+            header.driver_version != props.driverVersion ||
+            std::memcmp(header.pipeline_cache_uuid, props.pipelineCacheUUID.data(),
+                        VK_UUID_SIZE) != 0) {
+            LOG_WARNING(Render_Vulkan, "VkPipelineCache: saved for another device or driver, ignoring");
+            return {};
+        }
+        std::vector<u8> payload(blob.begin() + sizeof(VkCacheHeader), blob.end());
+        if (XXH3_64bits(payload.data(), payload.size()) != header.payload_hash) {
+            LOG_WARNING(Render_Vulkan, "VkPipelineCache: checksum mismatch, ignoring");
+            return {};
+        }
+        LOG_INFO(Render_Vulkan, "VkPipelineCache: loaded {} bytes", payload.size());
+        if (PipeStats::Enabled()) {
+            LOG_WARNING(Render_Vulkan, "DBG pipe vkcache loaded {} bytes", payload.size());
+        }
+        return payload;
+    } catch (...) {
+        LOG_WARNING(Render_Vulkan, "VkPipelineCache: exception while loading, ignoring");
+        return {};
+    }
+}
+
+void PipelineCache::SaveVkPipelineCacheData() {
+    if (!pipeline_cache || std::getenv("SHADPS4_PIPE_NO_VKCACHE")) {
+        return;
+    }
+    try {
+        const auto start = std::chrono::steady_clock::now();
+        auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+        if (result != vk::Result::eSuccess || data.empty()) {
+            LOG_WARNING(Render_Vulkan, "VkPipelineCache: could not get data ({})",
+                        vk::to_string(result));
+            return;
+        }
+        const auto props = instance.GetPhysicalDevice().getProperties();
+        VkCacheHeader header{};
+        header.magic = VkCacheMagic;
+        header.version = VkCacheVersion;
+        header.payload_size = data.size();
+        header.payload_hash = XXH3_64bits(data.data(), data.size());
+        std::memcpy(header.pipeline_cache_uuid, props.pipelineCacheUUID.data(), VK_UUID_SIZE);
+        header.vendor_id = props.vendorID;
+        header.device_id = props.deviceID;
+        header.driver_version = props.driverVersion;
+        const auto path = VkPipelineCachePath();
+        auto tmp = path;
+        tmp += ".tmp";
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+            if (!out) {
+                LOG_WARNING(Render_Vulkan, "VkPipelineCache: write failed");
+                return;
+            }
+        }
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            LOG_WARNING(Render_Vulkan, "VkPipelineCache: rename failed");
+            return;
+        }
+        vk_cache_saved_pipelines = PipeStats::Get().created.load();
+        const auto save_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+        LOG_INFO(Render_Vulkan, "VkPipelineCache: saved {} bytes in {:.0f} ms", data.size(),
+                 save_ms);
+        if (PipeStats::Enabled()) {
+            LOG_WARNING(Render_Vulkan, "DBG pipe vkcache saved {} bytes in {:.0f} ms", data.size(),
+                        save_ms);
+        }
+    } catch (...) {
+        LOG_WARNING(Render_Vulkan, "VkPipelineCache: exception while saving");
+    }
+}
+
+void PipelineCache::MaybeSaveVkPipelineCache() {
+    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    if (vk_cache_last_save_s == 0) {
+        vk_cache_last_save_s = now;
+        return;
+    }
+    if (now - vk_cache_last_save_s < 30) {
+        return;
+    }
+    vk_cache_last_save_s = now;
+    if (PipeStats::Get().created.load() != vk_cache_saved_pipelines && (!compiler || compiler->Pending() == 0)) {
+        SaveVkPipelineCacheData();
+    }
+}
+
+void PipelineCache::ProcessFinishedPipelines() {
+    if (!compiler || !compiler->HasFinished()) {
+        return;
+    }
+    finished_jobs.clear();
+    compiler->DrainFinished(finished_jobs);
+    auto& stats = PipeStats::Get();
+    for (auto& job : finished_jobs) {
+        stats.create_ns += job->create_ns;
+        if (job->result == vk::Result::eSuccess) {
+            ++stats.created;
+        } else {
+            ++stats.failed;
+        }
+        if (PipeStats::Enabled()) {
+            LOG_WARNING(Render_Vulkan,
+                        "DBG pipe done {:#x} create_ms={:.1f} queue_ms={:.1f} result={}", job->hash,
+                        job->create_ns / 1e6, job->queue_ns / 1e6, vk::to_string(job->result));
+        }
+        job->owner->OnCreated(std::move(job->pipeline), job->result, job->debug_name);
+        if (job->result == vk::Result::eSuccess && job->register_data) {
+            RegisterPipelineData(job->key, job->hash, job->sdata);
+        }
+    }
+    finished_jobs.clear();
+}
+
+bool PipelineCache::ShouldWaitForPipeline(const GraphicsPipelineKey& key) {
+    if (pipe_wait_per_frame_ns <= 0) {
+        return false;
+    }
+    const bool depth_only = key.num_color_attachments == 0 &&
+                            key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid;
+    const bool rect = key.prim_type == AmdGpu::PrimitiveType::RectList;
+    return depth_only || rect;
+}
+
+void PipelineCache::PipeStatsTick() {
+    if (!PipeStats::Enabled()) {
+        return;
+    }
+    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    if (pipe_stats_last_ns == 0) {
+        pipe_stats_last_ns = now;
+        return;
+    }
+    if (now - pipe_stats_last_ns < 1000000000) {
+        return;
+    }
+    auto& s = PipeStats::Get();
+    const u64 created = s.created.load(), failed = s.failed.load(), hits = s.hits.load(),
+              misses = s.misses.load(), skipped = s.skipped_draws.load(),
+              translate = s.translate_ns.load(), layout = s.layout_ns.load(),
+              create = s.create_ns.load(), waited = s.waited_ns.load(),
+              compute = s.compute_ns.load(), compute_created = s.compute_created.load();
+    LOG_WARNING(Render_Vulkan,
+                "DBG pipe: gfx_created={} failed={} hits={} misses={} skipped_draws={} "
+                "translate_ms={:.0f} layout_ms={:.0f} create_ms={:.0f} waited_ms={:.0f} "
+                "compute_created={} compute_ms={:.0f} queue_depth={} total_gfx={} dt={:.2f}s",
+                created - pipe_last_created, failed - pipe_last_failed, hits - pipe_last_hits,
+                misses - pipe_last_misses, skipped - pipe_last_skipped,
+                (translate - pipe_last_translate_ns) / 1e6, (layout - pipe_last_layout_ns) / 1e6,
+                (create - pipe_last_create_ns) / 1e6, (waited - pipe_last_waited_ns) / 1e6,
+                compute_created - pipe_last_compute_created, (compute - pipe_last_compute_ns) / 1e6,
+                compiler ? compiler->Pending() : 0u, graphics_pipelines.size(),
+                (now - pipe_stats_last_ns) / 1e9);
+    pipe_last_created = created;
+    pipe_last_failed = failed;
+    pipe_last_hits = hits;
+    pipe_last_misses = misses;
+    pipe_last_skipped = skipped;
+    pipe_last_translate_ns = translate;
+    pipe_last_layout_ns = layout;
+    pipe_last_create_ns = create;
+    pipe_last_waited_ns = waited;
+    pipe_last_compute_ns = compute;
+    pipe_last_compute_created = compute_created;
+    pipe_stats_last_ns = now;
+}
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
     draw_indirect_params = params;
+    ProcessFinishedPipelines();
+    PipeStatsTick();
+    MaybeSaveVkPipelineCache();
     if (!RefreshGraphicsKey()) {
         return nullptr;
     }
+    auto& stats = PipeStats::Get();
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+    if (!is_new) {
+        ++stats.hits;
+    }
     if (is_new) {
+        ++stats.misses;
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
         if (std::getenv("SHADPS4_DBG_SHADER_ID")) {
@@ -435,9 +695,14 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         GraphicsPipeline::SerializationSupport sdata{};
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
-            runtime_infos, fetch_shader, modules, sdata, false);
+            runtime_infos, fetch_shader, modules, sdata, false, compiler.get(), pipeline_hash);
 
-        RegisterPipelineData(graphics_key, pipeline_hash, sdata);
+        if (it->second->IsReady() && !it->second->IsFailed()) {
+            ++stats.created;
+            RegisterPipelineData(graphics_key, pipeline_hash, sdata);
+        } else if (it->second->IsFailed()) {
+            ++stats.failed;
+        }
         ++num_new_pipelines;
 
         if (EmulatorSettings.IsShaderCollect()) {
@@ -449,10 +714,35 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             }
         }
     }
-    return it->second.get();
+    GraphicsPipeline* pipeline = it->second.get();
+    if (!pipeline->IsReady() && ShouldWaitForPipeline(graphics_key)) {
+        if (pipe_wait_frame != frame_counter) {
+            pipe_wait_frame = frame_counter;
+            pipe_wait_budget_ns = pipe_wait_per_frame_ns;
+        }
+        if (pipe_wait_budget_ns > 0) {
+            const auto wait_start = std::chrono::steady_clock::now();
+            compiler->WaitFor(pipeline, pipe_wait_budget_ns);
+            const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - wait_start)
+                                    .count();
+            pipe_wait_budget_ns -= waited;
+            stats.waited_ns += static_cast<u64>(waited);
+            ProcessFinishedPipelines();
+        }
+    }
+    if (!pipeline->IsReady()) {
+        ++stats.skipped_draws;
+        return nullptr;
+    }
+    if (pipeline->IsFailed()) {
+        return nullptr;
+    }
+    return pipeline;
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
+    PipeStatsTick();
     if (!RefreshComputeKey()) {
         return nullptr;
     }
@@ -463,9 +753,15 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
 
         DebugCapturePipeline(true);
         ComputePipeline::SerializationSupport sdata{};
+        const auto compute_start = std::chrono::steady_clock::now();
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *infos[0],
                                                        modules[0], sdata, false);
+        PipeStats::Get().compute_ns += static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - compute_start)
+                .count());
+        ++PipeStats::Get().compute_created;
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
 
@@ -473,6 +769,9 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
             auto& m = modules[0];
             module_related_pipelines[m].emplace_back(compute_key);
         }
+    }
+    if (!it->second->Resolve()) {
+        return nullptr;
     }
     return it->second.get();
 }
@@ -812,12 +1111,18 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                               Shader::Backend::Bindings& binding) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
+    const auto translate_start = std::chrono::steady_clock::now();
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
     InitializeDescriptorReader(info);
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
+    if (PipeStats::Enabled()) {
+        LOG_WARNING(Render_Vulkan, "DBG spv {} {:#x} perm={} words={} xxh3={:#x}", info.hw_stage,
+                    info.pgm_hash, perm_idx, spv.size(),
+                    XXH3_64bits(spv.data(), spv.size() * sizeof(u32)));
+    }
 
     vk::ShaderModule module;
     static const bool dbg_capture = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
@@ -842,6 +1147,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
+    PipeStats::Get().translate_ns += static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - translate_start)
+            .count());
     return module;
 }
 
@@ -919,6 +1228,10 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
     std::optional<vk::ShaderModule> new_module{};
+    if (compiler) {
+        compiler->WaitIdle();
+        ProcessFinishedPipelines();
+    }
     for (const auto& [_, program] : program_cache) {
         for (auto& m : program->modules) {
             if (m.module == module) {

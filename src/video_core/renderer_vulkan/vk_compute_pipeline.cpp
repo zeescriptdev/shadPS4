@@ -9,6 +9,7 @@
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_compiler.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
@@ -17,7 +18,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
                                  const Shader::Info& info_, vk::ShaderModule module,
-                                 SerializationSupport& sdata, bool preloading /*=false*/)
+                                 SerializationSupport& sdata, bool preloading /*=false*/,
+                                 PipelineCompiler* compiler /*=nullptr*/)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache, true},
       compute_key{compute_key_} {
     auto& info = stages[int(Shader::SwStage::Compute)];
@@ -127,12 +129,58 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .stage = shader_ci,
         .layout = *pipeline_layout,
     };
+    if (preloading && compiler && compiler->NumWorkers() != 0) {
+        struct Data {
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup;
+            vk::ComputePipelineCreateInfo info;
+        };
+        auto data = std::make_shared<Data>();
+        data->subgroup = subgroup_size_ci;
+        data->info = compute_pipeline_ci;
+        data->info.stage.pNext = instance.IsSubgroupSize64Supported() ? &data->subgroup : nullptr;
+        slot = std::make_shared<AsyncPipelineSlot>();
+        resolved = false;
+        compiler->EnqueueTask([slot = slot, data, device, cache = pipeline_cache] {
+            auto [r, p] = device.createComputePipelineUnique(cache, data->info);
+            std::scoped_lock lock{slot->mutex};
+            slot->result = r;
+            if (r == vk::Result::eSuccess) {
+                slot->pipeline = std::move(p);
+            }
+            slot->done = true;
+            slot->cv.notify_all();
+        });
+        return;
+    }
     auto [pipeline_result, pipe] =
         instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+}
+
+bool ComputePipeline::Resolve() {
+    if (resolved) {
+        return !failed;
+    }
+    {
+        std::unique_lock lock{slot->mutex};
+        slot->cv.wait(lock, [&] { return slot->done; });
+        if (slot->result == vk::Result::eSuccess) {
+            pipeline = std::move(slot->pipeline);
+        } else {
+            failed = true;
+            LOG_ERROR(Render_Vulkan, "Failed to create preloaded compute pipeline: {}",
+                      vk::to_string(slot->result));
+        }
+    }
+    slot.reset();
+    resolved = true;
+    if (!failed) {
+        SetObjectName(instance.GetDevice(), *pipeline, "Compute Pipeline (preloaded)");
+    }
+    return !failed;
 }
 
 ComputePipeline::~ComputePipeline() = default;

@@ -13,6 +13,7 @@
 #include "shader_recompiler/specialization.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_pipeline_compiler.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "vulkan/vulkan.hpp"
 
@@ -138,6 +139,13 @@ private:
     std::map<u64, std::vector<u32>> dbg_spv;
     void DebugCapturePipeline(bool is_compute);
 
+    std::vector<u8> LoadVkPipelineCacheData();
+    void SaveVkPipelineCacheData();
+    void MaybeSaveVkPipelineCache();
+    void ProcessFinishedPipelines();
+    bool ShouldWaitForPipeline(const GraphicsPipelineKey& key);
+    void PipeStatsTick();
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();
@@ -176,6 +184,25 @@ private:
     GraphicsPipelineKey graphics_key{};
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
+    std::unique_ptr<PipelineCompiler> compiler;
+    std::vector<std::unique_ptr<GraphicsCreateJob>> finished_jobs;
+    s64 vk_cache_last_save_s{};
+    u64 vk_cache_saved_pipelines{};
+    s64 pipe_wait_budget_ns{};
+    u64 pipe_wait_frame{~0ull};
+    s64 pipe_wait_per_frame_ns{};
+    s64 pipe_stats_last_ns{};
+    u64 pipe_last_created{};
+    u64 pipe_last_failed{};
+    u64 pipe_last_hits{};
+    u64 pipe_last_misses{};
+    u64 pipe_last_skipped{};
+    u64 pipe_last_translate_ns{};
+    u64 pipe_last_layout_ns{};
+    u64 pipe_last_create_ns{};
+    u64 pipe_last_waited_ns{};
+    u64 pipe_last_compute_ns{};
+    u64 pipe_last_compute_created{};
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,

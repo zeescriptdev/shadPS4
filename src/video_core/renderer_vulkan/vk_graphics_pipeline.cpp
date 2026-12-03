@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
@@ -15,6 +16,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_compiler.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -37,8 +39,16 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
-    SerializationSupport& sdata, bool preloading)
+    SerializationSupport& sdata, bool preloading, PipelineCompiler* compiler, u64 hash)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
+    const auto layout_start = std::chrono::steady_clock::now();
+    auto job = std::make_unique<GraphicsCreateJob>();
+    job->device = instance.GetDevice();
+    job->cache = pipeline_cache;
+    job->owner = this;
+    job->hash = hash;
+    job->key = key_;
+    job->register_data = !preloading;
     if (fetch_shader_) {
         fetch_shader = *fetch_shader_;
     }
@@ -80,31 +90,40 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
 
-    const vk::PipelineVertexInputDivisorStateCreateInfo divisor_state = {
-        .vertexBindingDivisorCount = static_cast<u32>(sdata.divisors.size()),
-        .pVertexBindingDivisors = sdata.divisors.data(),
+    job->vertex_attributes = sdata.vertex_attributes;
+    job->vertex_bindings = sdata.vertex_bindings;
+    job->divisors = sdata.divisors;
+
+    auto& divisor_state = job->divisor_state;
+    divisor_state = {
+        .vertexBindingDivisorCount = static_cast<u32>(job->divisors.size()),
+        .pVertexBindingDivisors = job->divisors.data(),
     };
 
-    const vk::PipelineVertexInputStateCreateInfo vertex_input_info = {
-        .pNext = sdata.divisors.empty() ? nullptr : &divisor_state,
-        .vertexBindingDescriptionCount = static_cast<u32>(sdata.vertex_bindings.size()),
-        .pVertexBindingDescriptions = sdata.vertex_bindings.data(),
-        .vertexAttributeDescriptionCount = static_cast<u32>(sdata.vertex_attributes.size()),
-        .pVertexAttributeDescriptions = sdata.vertex_attributes.data(),
+    auto& vertex_input_info = job->vertex_input_info;
+    vertex_input_info = {
+        .pNext = job->divisors.empty() ? nullptr : &divisor_state,
+        .vertexBindingDescriptionCount = static_cast<u32>(job->vertex_bindings.size()),
+        .pVertexBindingDescriptions = job->vertex_bindings.data(),
+        .vertexAttributeDescriptionCount = static_cast<u32>(job->vertex_attributes.size()),
+        .pVertexAttributeDescriptions = job->vertex_attributes.data(),
     };
 
     const auto topology = LiverpoolToVK::PrimitiveType(key.prim_type);
-    const vk::PipelineInputAssemblyStateCreateInfo input_assembly = {
+    auto& input_assembly = job->input_assembly;
+    input_assembly = {
         .topology = topology,
     };
 
     const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
     const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList;
-    const vk::PipelineTessellationStateCreateInfo tessellation_state = {
+    auto& tessellation_state = job->tessellation_state;
+    tessellation_state = {
         .patchControlPoints = is_rect_list ? 3U : (is_quad_list ? 4U : key.patch_control_points),
     };
 
-    vk::StructureChain raster_chain = {
+    auto& raster_chain = job->raster_chain;
+    raster_chain = vk::StructureChain{
         vk::PipelineRasterizationStateCreateInfo{
             .depthClampEnable = key.depth_clamp_enable &&
                                 (!key.depth_clip_enable || instance.IsDepthClipEnableSupported()),
@@ -139,16 +158,22 @@ GraphicsPipeline::GraphicsPipeline(
         };
     }
     sdata.multisampling.pSampleMask = &key.sample_mask;
+    job->sample_mask = key.sample_mask;
+    job->multisampling = sdata.multisampling;
+    job->multisampling.pSampleMask = &job->sample_mask;
 
-    const vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control = {
+    auto& clip_control = job->clip_control;
+    clip_control = {
         .negativeOneToOne = key.clip_space == AmdGpu::ClipSpace::MinusWToW,
     };
 
-    const vk::PipelineViewportStateCreateInfo viewport_info = {
+    auto& viewport_info = job->viewport_info;
+    viewport_info = {
         .pNext = instance.IsDepthClipControlSupported() ? &clip_control : nullptr,
     };
 
-    boost::container::static_vector<vk::DynamicState, 32> dynamic_states = {
+    auto& dynamic_states = job->dynamic_states;
+    dynamic_states = {
         vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
         vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
         vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
@@ -169,17 +194,17 @@ GraphicsPipeline::GraphicsPipeline(
     }
     if (instance.IsVertexInputDynamicState()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
-    } else if (!sdata.vertex_bindings.empty()) {
+    } else if (!job->vertex_bindings.empty()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
     }
 
-    const vk::PipelineDynamicStateCreateInfo dynamic_info = {
+    auto& dynamic_info = job->dynamic_info;
+    dynamic_info = {
         .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
         .pDynamicStates = dynamic_states.data(),
     };
 
-    boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages>
-        shader_stages;
+    auto& shader_stages = job->shader_stages;
     auto stage = u32(Shader::SwStage::Vertex);
     if (infos[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
@@ -254,7 +279,8 @@ GraphicsPipeline::GraphicsPipeline(
         });
     }
 
-    const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
+    auto& subgroup_size_ci = job->subgroup_size_ci;
+    subgroup_size_ci = {
         .requiredSubgroupSize = 64,
     };
     for (auto& stage : shader_stages) {
@@ -264,7 +290,7 @@ GraphicsPipeline::GraphicsPipeline(
     const auto depth_format =
         instance.GetSupportedFormat(LiverpoolToVK::DepthFormat(key.z_format, key.stencil_format),
                                     vk::FormatFeatureFlagBits2::eDepthStencilAttachment);
-    std::array<vk::Format, Shader::IR::NumRenderTargets> color_formats;
+    auto& color_formats = job->color_formats;
     for (s32 i = 0; i < key.num_color_attachments; ++i) {
         const auto& col_buf = key.color_buffers[i];
         const auto format = LiverpoolToVK::SurfaceFormat(AmdGpu::DataFormat(col_buf.data_format),
@@ -280,19 +306,21 @@ GraphicsPipeline::GraphicsPipeline(
         color_formats[i] = color_format;
     }
 
-    std::array<vk::SampleCountFlagBits, AmdGpu::NUM_COLOR_BUFFERS> color_samples;
+    auto& color_samples = job->color_samples;
     std::ranges::transform(key.color_samples, color_samples.begin(), [&instance](u8 num_samples) {
         return num_samples ? LiverpoolToVK::NumSamples(num_samples, instance.GetColorSampleCounts())
                            : vk::SampleCountFlagBits::e1;
     });
-    const vk::AttachmentSampleCountInfoAMD mixed_samples = {
+    auto& mixed_samples = job->mixed_samples;
+    mixed_samples = {
         .colorAttachmentCount = key.num_color_attachments,
         .pColorAttachmentSamples = color_samples.data(),
         .depthStencilAttachmentSamples =
             LiverpoolToVK::NumSamples(key.depth_samples, instance.GetDepthSampleCounts()),
     };
 
-    const vk::PipelineRenderingCreateInfo pipeline_rendering_ci = {
+    auto& pipeline_rendering_ci = job->pipeline_rendering_ci;
+    pipeline_rendering_ci = {
         .pNext = instance.IsMixedDepthSamplesSupported() ? &mixed_samples : nullptr,
         .colorAttachmentCount = key.num_color_attachments,
         .pColorAttachmentFormats = color_formats.data(),
@@ -304,7 +332,7 @@ GraphicsPipeline::GraphicsPipeline(
                                        : vk::Format::eUndefined,
     };
 
-    std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
+    auto& attachments = job->attachments;
     for (u32 i = 0; i < key.num_color_attachments; i++) {
         const auto& control = key.blend_controls[i];
 
@@ -394,7 +422,8 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
 
-    const vk::PipelineColorBlendStateCreateInfo color_blending = {
+    auto& color_blending = job->color_blending;
+    color_blending = {
         .logicOpEnable =
             instance.IsLogicOpSupported() && key.logic_op != AmdGpu::ColorControl::LogicOp::Copy,
         .logicOp = LiverpoolToVK::LogicOp(key.logic_op),
@@ -405,9 +434,11 @@ GraphicsPipeline::GraphicsPipeline(
 
     // Required by spec unless VK_EXT_extended_dynamic_state3 is supported.
     // In practice, we use dynamic state for all of it.
-    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
+    auto& depth_stencil_info = job->depth_stencil_info;
+    depth_stencil_info = {};
 
-    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+    auto& pipeline_info = job->pipeline_info;
+    pipeline_info = {
         .pNext = &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
@@ -416,7 +447,7 @@ GraphicsPipeline::GraphicsPipeline(
         .pTessellationState = &tessellation_state,
         .pViewportState = &viewport_info,
         .pRasterizationState = &raster_chain.get(),
-        .pMultisampleState = &sdata.multisampling,
+        .pMultisampleState = &job->multisampling,
         .pDepthStencilState =
             !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
         .pColorBlendState = &color_blending,
@@ -424,12 +455,36 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = *pipeline_layout,
     };
 
-    auto [pipeline_result, pipe] =
-        device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
-               vk::to_string(pipeline_result));
-    pipeline = std::move(pipe);
-    SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+    job->sdata = sdata;
+    job->debug_name = debug_str;
+    const auto layout_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - layout_start)
+                               .count();
+    PipeStats::Get().layout_ns += static_cast<u64>(layout_ns);
+
+    if (compiler && compiler->NumWorkers() != 0) {
+        pending_job = job.get();
+        compiler->Enqueue(std::move(job));
+        return;
+    }
+    job->Run();
+    PipeStats::Get().create_ns += job->create_ns;
+    OnCreated(std::move(job->pipeline), job->result, debug_str);
+}
+
+void GraphicsPipeline::OnCreated(vk::UniquePipeline&& created, vk::Result result,
+                                 const std::string& debug_name) {
+    pending_job = nullptr;
+    if (result != vk::Result::eSuccess) {
+        failed = true;
+        ready = true;
+        LOG_ERROR(Render_Vulkan, "Failed to create graphics pipeline {}: {}", debug_name,
+                  vk::to_string(result));
+        return;
+    }
+    pipeline = std::move(created);
+    SetObjectName(instance.GetDevice(), *pipeline, "Graphics Pipeline {}", debug_name);
+    ready = true;
 }
 
 GraphicsPipeline::~GraphicsPipeline() = default;

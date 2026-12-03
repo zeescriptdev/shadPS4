@@ -25,6 +25,8 @@ static constexpr u32 MaxVertexBufferCount = 32;
 class Instance;
 class Scheduler;
 class DescriptorHeap;
+class PipelineCompiler;
+struct GraphicsCreateJob;
 
 template <typename T>
 using VertexInputs = boost::container::static_vector<T, MaxVertexBufferCount>;
@@ -98,8 +100,19 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      const Shader::Gcn::FetchShaderData* fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading);
+                     bool preloading, PipelineCompiler* compiler = nullptr, u64 hash = 0);
     ~GraphicsPipeline();
+
+    [[nodiscard]] bool IsReady() const noexcept {
+        return ready;
+    }
+
+    [[nodiscard]] bool IsFailed() const noexcept {
+        return failed;
+    }
+
+    void OnCreated(vk::UniquePipeline&& created, vk::Result result,
+                   const std::string& debug_name);
 
     const Shader::Gcn::FetchShaderData& GetFetchShader() const noexcept {
         return fetch_shader;
@@ -122,6 +135,9 @@ private:
 private:
     GraphicsPipelineKey key;
     Shader::Gcn::FetchShaderData fetch_shader{};
+    GraphicsCreateJob* pending_job{};
+    bool ready{};
+    bool failed{};
 };
 
 struct ClipDistanceShaderKey {
