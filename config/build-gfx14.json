@@ -1,0 +1,21 @@
+{
+  "GPU": {
+    "readbacks_mode": 1,
+    "readback_linear_images_enabled": true,
+    "fsr_enabled": true,
+    "rcas_enabled": true,
+    "window_width": 1920,
+    "window_height": 1080,
+    "present_mode": "Fifo",
+    "dump_shaders": false
+  },
+  "Vulkan": {
+    "pipeline_cache_enabled": true,
+    "vkvalidation_enabled": false
+  },
+  "Log": {
+    "sync": false,
+    "filter": "*:warning Lib.SystemGesture:critical Lib.VrServiceDialog:critical Lib.HmdSetupDialog:critical Core.Linker:error",
+    "skip_duplicate": true
+  }
+}
