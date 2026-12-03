@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/dbg_prof.h"
 #include <algorithm>
 #include <magic_enum/magic_enum.hpp>
 #include <xxhash.h>
@@ -207,6 +208,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     if (async) {
         scheduler.DeferOperation(std::move(write_data));
     } else {
+        DbgProf::Scope prof_fin{DbgProf::FinishBufferRead};
         scheduler.Finish();
         write_data();
     }
@@ -214,12 +216,15 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         ObtainBufferFlags flags) {
+    DbgProf::Scope prof_obtain{size > STREAM_THRESHOLD ? DbgProf::ObtainBufferBig
+                                                       : DbgProf::ObtainBufferOther};
     const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
     const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
     const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
         !IsRegionGpuModified(device_addr, size)) {
+        DbgProf::Scope prof_stream{DbgProf::ObtainBufferStream};
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
@@ -230,9 +235,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const auto* arena = GetArena(first_block, last_block);
     EnsureResident(arena, first_block, last_block);
     if (is_written) {
+        DbgProf::Scope prof_dirty{DbgProf::MarkGpuDirty};
         texture_cache.MarkAsMaybeGpuDirty(device_addr, size);
     }
-    SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
+    {
+        DbgProf::Scope prof_sync{DbgProf::SyncMemory};
+        SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
+    }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
     }

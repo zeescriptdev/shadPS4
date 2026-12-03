@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/position.h"
 #include "shader_recompiler/ir/reinterpret.h"
@@ -120,6 +123,12 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
     const auto& exp = inst.control.exp;
     const IR::Attribute mrt{exp.target};
     info.mrt_mask |= 1u << static_cast<u8>(mrt);
+    static const char* const dbg_index_mode = std::getenv("SHADPS4_DBG_INDEX_COLOR");
+    if (dbg_index_mode && info.hw_stage == HwStage::Fragment &&
+        mrt == IR::Attribute::RenderTarget0 &&
+        (std::strcmp(dbg_index_mode, "offset") == 0 || std::strcmp(dbg_index_mode, "value") == 0)) {
+        return;
+    }
 
     // Dual source blending uses MRT1 for exporting src1
     u32 color_buffer_idx = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
@@ -175,6 +184,17 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
         }
     }
 
+    static const char* const dbg_shader_id = std::getenv("SHADPS4_DBG_SHADER_ID");
+    const bool dbg_replace =
+        dbg_shader_id && info.hw_stage == HwStage::Fragment &&
+        ((dbg_shader_id[0] == '1' && mrt == IR::Attribute::RenderTarget1) ||
+         (dbg_shader_id[0] == '2' && mrt == IR::Attribute::RenderTarget0));
+    const auto dbg_color = DbgShaderIdColor(info.pgm_hash);
+    const auto dbg_linear = [](u8 byte) {
+        const float c = byte / 255.0f;
+        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+
     // Swizzle components and export
     const auto swizzle = AmdGpu::CompMapping{.raw = color_buffer.swizzle};
     for (u32 i = 0; i < 4; ++i) {
@@ -184,6 +204,9 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
         }
         auto converted = ApplyWriteNumberConversion(
             ir, swizzled_comp, AmdGpu::NumberConversion(color_buffer.num_conversion));
+        if (dbg_replace && i < 3) {
+            converted = ir.Imm32(dbg_linear(dbg_color[i]));
+        }
         if (color_buffer.needs_unorm_fixup) {
             // FIXME: Fix-up for GPUs where float-to-unorm rounding is off from expected.
             converted = ir.FPSub(converted, ir.Imm32(1.f / 127500.f));

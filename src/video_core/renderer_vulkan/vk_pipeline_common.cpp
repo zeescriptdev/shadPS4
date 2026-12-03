@@ -19,8 +19,8 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
 
 Pipeline::~Pipeline() = default;
 
-void Pipeline::BindResources(DescriptorWrites& set_writes,
-                             const Shader::PushData& push_data) const {
+void Pipeline::BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
+                             std::span<const vk::DescriptorSet> table_sets) const {
     const auto cmdbuf = scheduler.CommandBuffer();
     const auto bind_point =
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
@@ -29,21 +29,21 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
     cmdbuf.pushConstants(*pipeline_layout, stage_flags, 0u, sizeof(push_data), &push_data);
 
     // Bind descriptor set.
-    if (set_writes.empty()) {
-        return;
+    if (!set_writes.empty()) {
+        if (uses_push_descriptors) {
+            cmdbuf.pushDescriptorSetKHR(bind_point, *pipeline_layout, 0, set_writes);
+        } else {
+            const auto desc_set = desc_heap.Commit(*desc_layout);
+            for (auto& set_write : set_writes) {
+                set_write.dstSet = desc_set;
+            }
+            instance.GetDevice().updateDescriptorSets(set_writes, {});
+            cmdbuf.bindDescriptorSets(bind_point, *pipeline_layout, 0, desc_set, {});
+        }
     }
-
-    if (uses_push_descriptors) {
-        cmdbuf.pushDescriptorSetKHR(bind_point, *pipeline_layout, 0, set_writes);
-        return;
+    if (!table_sets.empty()) {
+        cmdbuf.bindDescriptorSets(bind_point, *pipeline_layout, 1, table_sets, {});
     }
-
-    const auto desc_set = desc_heap.Commit(*desc_layout);
-    for (auto& set_write : set_writes) {
-        set_write.dstSet = desc_set;
-    }
-    instance.GetDevice().updateDescriptorSets(set_writes, {});
-    cmdbuf.bindDescriptorSets(bind_point, *pipeline_layout, 0, desc_set, {});
 }
 
 std::string Pipeline::GetDebugString() const {

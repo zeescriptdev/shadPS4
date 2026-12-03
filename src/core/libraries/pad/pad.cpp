@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <cstdlib>
+#include <string>
+#include <vector>
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -365,8 +369,73 @@ int PS4_SYSV_ABI scePadOutputReport() {
     return ORBIS_OK;
 }
 
+namespace {
+struct DbgAutopress {
+    std::vector<u32> buttons;
+    u64 period_ms{1500};
+    std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
+    bool enabled{};
+};
+
+const DbgAutopress& GetDbgAutopress() {
+    static const DbgAutopress instance = [] {
+        DbgAutopress result;
+        const char* env = std::getenv("SHADPS4_DBG_AUTOPRESS");
+        if (!env || !*env) {
+            return result;
+        }
+        std::string text{env};
+        if (const auto colon = text.find(':'); colon != std::string::npos) {
+            result.period_ms = std::strtoull(text.c_str() + colon + 1, nullptr, 10);
+            text.resize(colon);
+        }
+        static const std::pair<const char*, u32> names[] = {
+            {"cross", 0x4000},   {"circle", 0x2000}, {"triangle", 0x1000}, {"square", 0x8000},
+            {"options", 0x8},    {"up", 0x10},       {"down", 0x40},       {"left", 0x80},
+            {"right", 0x20},     {"l1", 0x400},      {"r1", 0x800},        {"l2", 0x100},
+            {"r2", 0x200},
+        };
+        size_t pos = 0;
+        while (pos <= text.size()) {
+            const auto comma = text.find(',', pos);
+            const std::string name = text.substr(pos, comma == std::string::npos ? comma : comma - pos);
+            for (const auto& [key, mask] : names) {
+                if (name == key) {
+                    result.buttons.push_back(mask);
+                }
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+        result.enabled = !result.buttons.empty();
+        return result;
+    }();
+    return instance;
+}
+
+u32 DbgAutopressMask() {
+    const auto& autopress = GetDbgAutopress();
+    if (!autopress.enabled) {
+        return 0;
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - autopress.start)
+                             .count();
+    if (elapsed < 20000 || autopress.period_ms == 0) {
+        return 0;
+    }
+    const u64 since = static_cast<u64>(elapsed - 20000);
+    if (since % autopress.period_ms >= 100) {
+        return 0;
+    }
+    return autopress.buttons[(since / autopress.period_ms) % autopress.buttons.size()];
+}
+} // namespace
+
 int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
-    if (num > 0 && !states[0].connected) {
+    if (num > 0 && !states[0].connected && !GetDbgAutopress().enabled) {
         pData[0] = {};
         pData[0].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
         pData[0].connected = false;
@@ -381,14 +450,14 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
             pData[i].leftStick = {128, 128};
             pData[i].rightStick = {128, 128};
             pData[i].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
-            pData[i].connected = states[i].connected;
+            pData[i].connected = states[i].connected || GetDbgAutopress().enabled;
             pData[i].timestamp = states[i].time;
             pData[i].connectedCount = states[i].connected_count;
             pData[i].deviceUniqueDataLen = 0;
             continue;
         }
 
-        pData[i].buttons = states[i].buttonsState;
+        pData[i].buttons = states[i].buttonsState | static_cast<OrbisPadButtonDataOffset>(DbgAutopressMask());
         pData[i].leftStick.x = states[i].axes[static_cast<int>(Input::Axis::LeftX)];
         pData[i].leftStick.y = states[i].axes[static_cast<int>(Input::Axis::LeftY)];
         pData[i].rightStick.x = states[i].axes[static_cast<int>(Input::Axis::RightX)];

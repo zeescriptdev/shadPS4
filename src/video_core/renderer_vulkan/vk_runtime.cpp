@@ -175,7 +175,11 @@ bool Runtime::Transit(VideoCore::Image* image, VideoCore::Image::BackingImage* b
         image->InvalidateSubrects();
     }
     image->GetBarriers(image_barriers, *backing, dst_layout, dst_access, dst_stage, subres_range);
-    return image_barriers.size() != prev_num_barriers;
+    const bool added = image_barriers.size() != prev_num_barriers;
+    if (added && image->table_bound) {
+        ++VideoCore::Image::table_epoch;
+    }
+    return added;
 }
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,

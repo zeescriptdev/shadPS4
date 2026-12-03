@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <optional>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -113,7 +117,12 @@ public:
 
     u32 Add(const ImageResource& desc) {
         const u32 index{Add(image_resources, desc, [&desc](const auto& existing) {
-            return desc.sharp_fetch == existing.sharp_fetch && desc.is_array == existing.is_array &&
+            return desc.sharp_fetch == existing.sharp_fetch &&
+                   desc.descriptor_count == existing.descriptor_count &&
+                   desc.descriptor_stride_dw == existing.descriptor_stride_dw &&
+                   desc.descriptor_offset_dw == existing.descriptor_offset_dw &&
+                   desc.descriptor_expected_type == existing.descriptor_expected_type &&
+                   desc.is_array == existing.is_array &&
                    desc.mip_fallback_mode == existing.mip_fallback_mode &&
                    desc.constant_mip_index == existing.constant_mip_index &&
                    desc.post_op == existing.post_op &&
@@ -228,6 +237,110 @@ void PatchBufferSharp(const ResourceDiscovery& resource, Info& info, Descriptors
     inst.SetArg(0, ir.Imm32(buffer_binding));
 }
 
+static std::optional<ImageResource> PrepareBufferImageArray(const ResourceDiscovery& resource,
+                                                            Info& info, const Profile& profile) {
+    if (resource.image_array_index.IsEmpty() || !info.read_descriptor_memory) {
+        return std::nullopt;
+    }
+    const BufferResource source{
+        .sharp_fetch = ConstructSharpFetch<AmdGpu::Buffer>(resource.image_array_buffer),
+    };
+    const auto table = source.GetSharp(info);
+    const u64 record_size = u64{resource.image_array_stride_dw} * 4;
+    const u64 table_count = record_size != 0 ? table.GetSize() / record_size : 0;
+    constexpr u64 MaxTableDescriptors = 6144;
+    const u64 count = std::min(table_count, MaxTableDescriptors);
+    if (!table || table.base_address == 0 || table.swizzle_enable || count == 0 ||
+        table.GetSize() % record_size != 0) {
+        LOG_WARNING(Render_Recompiler, "Unsupported image descriptor table: size={:#x}",
+                    table.GetSize());
+        return std::nullopt;
+    }
+    for (const auto& image : info.images) {
+        if (image.descriptor_count == count + 1 &&
+            image.descriptor_stride_dw == resource.image_array_stride_dw &&
+            image.descriptor_offset_dw == resource.image_array_offset_dw &&
+            image.descriptor_table.sharp_fetch == source.sharp_fetch) {
+            return image;
+        }
+    }
+    const u32 base = info.srt_info.flattened_bufsize_dw;
+    u64 descriptors = count + 1;
+    for (const auto& image : info.images) {
+        descriptors += image.NumBindings(info);
+    }
+    if (descriptors + NUM_IMAGES > profile.max_sampled_image_descriptors ||
+        count + 1 > (std::numeric_limits<u16>::max() - base) / 8) {
+        LOG_WARNING(Render_Recompiler,
+                    "Image descriptor table exceeds host or flat-buffer capacity: count={}", count);
+        return std::nullopt;
+    }
+    ImageResource image{};
+    image.sharp_fetch.summary = SharpFetch<AmdGpu::Image>::Summary::SingleLoad;
+    image.sharp_fetch.offsets[0] = base;
+    image.descriptor_count = static_cast<u32>(count + 1);
+    image.descriptor_stride_dw = resource.image_array_stride_dw;
+    image.descriptor_offset_dw = resource.image_array_offset_dw;
+    image.descriptor_table = source;
+    info.srt_info.flattened_bufsize_dw += image.descriptor_count * 8;
+    info.flattened_ud_buf.resize(info.srt_info.flattened_bufsize_dw);
+    info.RefreshImageDescriptorTable(image);
+    LOG_INFO(Render_Recompiler,
+             "Bound dynamic image descriptor table: count={}, stage={}, shader={:#x}", count,
+             info.hw_stage, info.pgm_hash);
+    return image;
+}
+
+static bool IsCubeFaceOpcode(IR::Opcode opcode) {
+    switch (opcode) {
+    case IR::Opcode::CubeFaceIndex:
+    case IR::Opcode::CubeFaceCoordS:
+    case IR::Opcode::CubeFaceCoordT:
+    case IR::Opcode::CubeFaceMajorAxis:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static u32 InferTableSiteViewType(const IR::Inst& inst, bool is_array) {
+    if (inst.GetOpcode() != IR::Opcode::ImageSampleRaw) {
+        return 0;
+    }
+    boost::container::small_vector<const IR::Inst*, 64> stack;
+    boost::container::small_vector<const IR::Inst*, 64> seen;
+    for (size_t i = 2; i < 5; ++i) {
+        if (const auto* body = inst.Arg(i).TryInst()) {
+            stack.push_back(body);
+        }
+    }
+    while (!stack.empty() && seen.size() < 512) {
+        const IR::Inst* current = stack.back();
+        stack.pop_back();
+        if (std::ranges::find(seen, current) != seen.end()) {
+            continue;
+        }
+        seen.push_back(current);
+        if (IsCubeFaceOpcode(current->GetOpcode())) {
+            return u32(AmdGpu::ImageType::Cube);
+        }
+        for (size_t i = 0; i < current->NumArgs(); ++i) {
+            if (const auto* arg = current->Arg(i).TryInst()) {
+                stack.push_back(arg);
+            }
+        }
+    }
+    return is_array ? u32(AmdGpu::ImageType::Color2DArray) : 0u;
+}
+
+static std::optional<u32> DbgForcedTableIndex() {
+    static const char* const value = std::getenv("SHADPS4_DBG_TABLE_INDEX");
+    if (!value || !*value) {
+        return std::nullopt;
+    }
+    return static_cast<u32>(std::strtoul(value, nullptr, 10));
+}
+
 void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
                      const Profile& profile) {
     IR::Inst& inst = *resource.user;
@@ -240,8 +353,15 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
     // need fallback (TODO is this 100% true?)
     const bool needs_mip_storage_fallback =
         inst_info.has_lod && is_written && !profile.supports_image_load_store_lod;
+    const auto array = PrepareBufferImageArray(resource, info, profile);
     ImageResource image_res = {
-        .sharp_fetch = ConstructSharpFetch<AmdGpu::Image>(resource.sharps[0]),
+        .sharp_fetch =
+            array ? array->sharp_fetch : ConstructSharpFetch<AmdGpu::Image>(resource.sharps[0]),
+        .descriptor_count = array ? array->descriptor_count : 0,
+        .descriptor_stride_dw = array ? array->descriptor_stride_dw : 0,
+        .descriptor_offset_dw = array ? array->descriptor_offset_dw : 0,
+        .descriptor_table = array ? array->descriptor_table : BufferResource{},
+        .descriptor_expected_type = array ? InferTableSiteViewType(inst, bool(inst_info.is_array)) : 0u,
         .is_depth = bool(inst_info.is_depth),
         .is_atomic = is_atomic,
         .is_array = bool(inst_info.is_array),
@@ -326,6 +446,126 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
 
+    if (array && std::getenv("SHADPS4_RT_DUMP_DIR")) {
+        auto* index_inst = resource.image_array_index.TryInst();
+        if (index_inst && index_inst->GetOpcode() == IR::Opcode::BitwiseAnd32) {
+            index_inst = index_inst->Arg(0).TryInst();
+        }
+        if (index_inst && index_inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
+            const auto table_arg = index_inst->Arg(0);
+            Info::DbgIndexBuffer entry{};
+            bool valid = false;
+            if (table_arg.IsImmediate()) {
+                entry.is_binding = true;
+                entry.binding = table_arg.U32();
+                valid = true;
+            } else if (auto* composite = table_arg.TryInst();
+                       composite && composite->GetOpcode() == IR::Opcode::CompositeConstructU32x4) {
+                SharpReference ref{};
+                ref.num_dwords = 4;
+                for (u32 k = 0; k < 4; ++k) {
+                    ref.dwords[k] = composite->Arg(k);
+                }
+                entry.resource.sharp_fetch = ConstructSharpFetch<AmdGpu::Buffer>(ref);
+                valid = true;
+            }
+            if (valid) {
+                bool known = false;
+                for (const auto& other : info.dbg_index_buffers) {
+                    known |= other.is_binding == entry.is_binding &&
+                             other.binding == entry.binding &&
+                             other.resource.sharp_fetch == entry.resource.sharp_fetch;
+                }
+                if (!known) {
+                    info.dbg_index_buffers.push_back(entry);
+                    LOG_WARNING(Render_Recompiler,
+                                "DBG table index buffer: shader={:#x} is_binding={} binding={}",
+                                info.pgm_hash, entry.is_binding, entry.binding);
+                }
+            }
+        }
+    }
+
+    static const char* const dbg_carrier_mode = std::getenv("SHADPS4_DBG_INDEX_COLOR");
+    if (array && dbg_carrier_mode && info.hw_stage == HwStage::Fragment &&
+        (std::strcmp(dbg_carrier_mode, "offset") == 0 ||
+         std::strcmp(dbg_carrier_mode, "value") == 0)) {
+        static const char* const site_env = std::getenv("SHADPS4_DBG_INDEX_SITE");
+        const u32 wanted_site = site_env ? static_cast<u32>(std::strtoul(site_env, nullptr, 10)) : 0;
+        const u32 site = info.dbg_table_site_counter++;
+        if (site == wanted_site) {
+            const bool offset_mode = std::strcmp(dbg_carrier_mode, "offset") == 0;
+            const IR::Inst* index_inst = resource.image_array_index.TryInst();
+            if (index_inst && index_inst->GetOpcode() == IR::Opcode::BitwiseAnd32) {
+                index_inst = index_inst->Arg(0).TryInst();
+            }
+            IR::U32 carrier{resource.image_array_index};
+            bool usable = true;
+            if (offset_mode) {
+                if (index_inst && index_inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
+                    carrier = IR::U32{index_inst->Arg(1)};
+                } else {
+                    usable = false;
+                }
+            }
+            if (usable) {
+                info.mrt_mask |= 1u;
+                const auto component = [&](u32 shift) {
+                    const IR::U32 field =
+                        ir.BitFieldExtract(carrier, ir.Imm32(shift), ir.Imm32(10u), false);
+                    return ir.FPMul(IR::F32{ir.ConvertUToF(32, 32, field)},
+                                    ir.Imm32(1.0f / 1023.0f));
+                };
+                ir.SetAttribute(IR::Attribute::RenderTarget0, component(0), 0);
+                ir.SetAttribute(IR::Attribute::RenderTarget0, component(10), 1);
+                ir.SetAttribute(IR::Attribute::RenderTarget0, component(20), 2);
+                ir.SetAttribute(IR::Attribute::RenderTarget0, ir.Imm32(1.0f), 3);
+            }
+            LOG_WARNING(Render_Recompiler,
+                        "DBG index carrier: shader={:#x} site={} mode={} usable={} index_op={}",
+                        info.pgm_hash, site, dbg_carrier_mode, usable,
+                        index_inst ? IR::NameOf(index_inst->GetOpcode()) : "none");
+        }
+    }
+
+    if (array) {
+        for (u32 dw = 0; dw < resource.sharps[0].dwords.size(); ++dw) {
+            auto* read = resource.sharps[0].dwords[dw].TryInst();
+            if (read && read->GetOpcode() == IR::Opcode::ReadConstBuffer) {
+                IR::IREmitter reader{*read->GetParent(),
+                                     IR::Block::InstructionList::s_iterator_to(*read)};
+                const auto forced = DbgForcedTableIndex();
+                IR::U32 packed_offset = reader.Imm32(0);
+                if (forced) {
+                    packed_offset = reader.Imm32(*forced * 8 + dw);
+                } else {
+                    packed_offset = reader.IAdd(
+                        reader.ShiftLeftLogical(IR::U32{resource.image_array_index},
+                                                reader.Imm32(3)),
+                        reader.Imm32(dw));
+                }
+                read->ReplaceUsesWith(reader.ReadConstArray(
+                    reader.Imm32(array->sharp_fetch.offsets[0]), packed_offset,
+                    reader.Imm32((array->descriptor_count - 1) * 8)));
+            }
+        }
+    }
+
+    const auto checked_index = [&](const IR::U32& index) -> IR::U32 {
+        static const bool disabled = std::getenv("SHADPS4_DBG_NO_CHECKED_INDEX") != nullptr;
+        if (disabled) {
+            return index;
+        }
+        const IR::U32 slot_offset =
+            ir.IAdd(ir.ShiftLeftLogical(index, ir.Imm32(3u)), ir.Imm32(3u));
+        const IR::U32 type_word{ir.ReadConstArray(ir.Imm32(array->sharp_fetch.offsets[0]),
+                                                  slot_offset,
+                                                  ir.Imm32((array->descriptor_count - 1) * 8))};
+        const IR::U1 valid =
+            ir.INotEqual(ir.ShiftRightLogical(type_word, ir.Imm32(28u)), ir.Imm32(0u));
+        return IR::U32{ir.Select(valid, index, ir.Imm32(array->descriptor_count - 1))};
+    };
+
     if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
         auto& lod_prod = resource.sharps[1].post_op_data.lod_prod;
         const u32 sampler_binding = descriptors.Add(SamplerResource{
@@ -335,9 +575,25 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
                 lod_prod.IsEmpty() ? UNKNOWN_LOCATION : SharpLocationFromSource(lod_prod.Inst()),
             .is_depth = bool(inst_info.is_depth), // true for the _C (compare) opcodes
         });
-        inst.SetArg(0, ir.Imm32(image_binding | sampler_binding << 16));
+        const auto handle = ir.Imm32(image_binding | sampler_binding << 16);
+        const auto forced = DbgForcedTableIndex();
+        IR::U32 table_index{resource.image_array_index.IsEmpty() ? IR::Value{ir.Imm32(0)}
+                                                                 : resource.image_array_index};
+        if (forced) {
+            table_index = ir.Imm32(*forced);
+        }
+        inst.SetArg(0, array ? ir.ImageDescriptorHandle(handle, checked_index(table_index))
+                             : IR::Value{handle});
     } else {
-        inst.SetArg(0, ir.Imm32(image_binding));
+        const auto handle = ir.Imm32(image_binding);
+        const auto forced = DbgForcedTableIndex();
+        IR::U32 table_index{resource.image_array_index.IsEmpty() ? IR::Value{ir.Imm32(0)}
+                                                                 : resource.image_array_index};
+        if (forced) {
+            table_index = ir.Imm32(*forced);
+        }
+        inst.SetArg(0, array ? ir.ImageDescriptorHandle(handle, checked_index(table_index))
+                             : IR::Value{handle});
     }
 }
 
@@ -654,7 +910,8 @@ void PatchBufferArgs(IR::Inst& inst, Info& info) {
 void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image_res,
                           const AmdGpu::Image& image) {
     const auto handle = inst.Arg(0);
-    const auto& sampler_res = info.samplers[(handle.U32() >> 16) & 0xFFFF];
+    const u32 binding = handle.IsImmediate() ? handle.U32() : handle.Inst()->Arg(0).U32();
+    const auto& sampler_res = info.samplers[(binding >> 16) & 0xFFFF];
     const auto sampler = sampler_res.GetSharp(info);
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
@@ -840,6 +1097,27 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     if (sampler.force_degamma && image.GetNumberFmt() != AmdGpu::NumberFormat::Srgb) {
         converted = ApplyForceDegamma(ir, texel);
     }
+    static const char* const dbg_index_color = std::getenv("SHADPS4_DBG_INDEX_COLOR");
+    if (dbg_index_color && std::strcmp(dbg_index_color, "1") == 0 &&
+        image_res.descriptor_count != 0) {
+        if (const IR::Inst* descriptor = handle.TryInst();
+            descriptor && descriptor->GetOpcode() == IR::Opcode::ImageDescriptorHandle) {
+            const IR::U32 index{descriptor->Arg(1)};
+            const IR::U1 is_zero = ir.IEqual(index, ir.Imm32(0u));
+            const IR::U1 out_of_range =
+                ir.IGreaterThanEqual(index, ir.Imm32(image_res.descriptor_count - 1), false);
+            const IR::U32 hashed = ir.BitwiseAnd(ir.IMul(index, ir.Imm32(35u)), ir.Imm32(255u));
+            const IR::F32 green_value =
+                ir.FPAdd(ir.Imm32(0.25f),
+                         ir.FPMul(ir.Imm32(0.75f / 255.0f), IR::F32{ir.ConvertUToF(32, 32, hashed)}));
+            const IR::F32 red = IR::F32{ir.Select(is_zero, ir.Imm32(1.0f), ir.Imm32(0.0f))};
+            const IR::F32 blue = IR::F32{ir.Select(out_of_range, ir.Imm32(1.0f), ir.Imm32(0.0f))};
+            const IR::F32 green = IR::F32{ir.Select(
+                is_zero, ir.Imm32(0.0f),
+                ir.Select(out_of_range, ir.Imm32(0.0f), green_value))};
+            converted = ir.CompositeConstruct(red, green, blue, ir.Imm32(1.0f));
+        }
+    }
     inst.ReplaceUsesWith(converted);
 }
 
@@ -850,7 +1128,9 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     }
 
     const auto image_handle = inst.Arg(0);
-    const auto binding_index = image_handle.U32() & 0xFFFF;
+    const u32 binding_index =
+        (image_handle.IsImmediate() ? image_handle.U32() : image_handle.Inst()->Arg(0).U32()) &
+        0xFFFF;
     const auto& image_res = info.images[binding_index];
     auto image = image_res.GetSharp(info);
 

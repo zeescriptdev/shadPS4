@@ -173,6 +173,10 @@ void Translator::EmitPrologue(IR::Block* first_block) {
                 if (profile.supports_amd_shader_explicit_vertex_parameter ||
                     profile.supports_fragment_shader_barycentric) {
                     ir.SetVectorReg(IR::VectorReg(vreg), ir.GetAttribute(attrib, comp));
+                } else {
+                    const bool is_inv_w =
+                        attrib == IR::Attribute::BaryCoordPullModel && comp == 2;
+                    ir.SetVectorReg(IR::VectorReg(vreg), ir.Imm32(is_inv_w ? 1.0f : 0.0f));
                 }
             });
         const auto addr_flags = runtime_info.hw.fs.addr_flags;

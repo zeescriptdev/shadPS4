@@ -1001,15 +1001,50 @@ void EmitContext::DefineImagesAndSamplers() {
 
         const u32 num_bindings = image_desc.NumBindings(info);
         Id pointee_type = image_type;
-        if (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex) {
+        if (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex ||
+            image_desc.descriptor_count != 0) {
             pointee_type = TypeArray(pointee_type, ConstU32(num_bindings));
+        }
+        if (image_desc.descriptor_count != 0) {
+            AddCapability(spv::Capability::ShaderNonUniform);
+            AddCapability(spv::Capability::SampledImageArrayNonUniformIndexing);
+            if (profile.supported_spirv < 0x00010500) {
+                AddExtension("SPV_EXT_descriptor_indexing");
+            }
         }
 
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, pointee_type)};
         const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
-        Decorate(id, spv::Decoration::Binding, binding.unified);
-        binding.unified += num_bindings;
-        Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        if (image_desc.descriptor_count != 0) {
+            Decorate(id, spv::Decoration::Binding, 0U);
+            Decorate(id, spv::Decoration::DescriptorSet, 1U + binding.table);
+            const Id record_array_type{TypeRuntimeArray(U32[1])};
+            const Id record_struct_type{TypeStruct(record_array_type)};
+            if (std::ranges::find(buf_type_ids, record_array_type.value, &Id::value) ==
+                buf_type_ids.end()) {
+                Decorate(record_array_type, spv::Decoration::ArrayStride, 4U);
+                Decorate(record_struct_type, spv::Decoration::Block);
+                MemberName(record_struct_type, 0, "data");
+                MemberDecorate(record_struct_type, 0, spv::Decoration::Offset, 0U);
+                buf_type_ids.push_back(record_array_type);
+            }
+            const Id record_struct_pointer{
+                TypePointer(spv::StorageClass::StorageBuffer, record_struct_type)};
+            const Id record_pointer{TypePointer(spv::StorageClass::StorageBuffer, U32[1])};
+            const Id table_id{
+                AddGlobalVariable(record_struct_pointer, spv::StorageClass::StorageBuffer)};
+            Decorate(table_id, spv::Decoration::Binding, 1U);
+            Decorate(table_id, spv::Decoration::DescriptorSet, 1U + binding.table);
+            Decorate(table_id, spv::Decoration::NonWritable);
+            Name(table_id, fmt::format("{}_table_records_{}", hw_stage, table_buffers.size()));
+            interfaces.push_back(table_id);
+            table_buffers.push_back({image_desc.sharp_fetch.offsets[0], table_id, record_pointer});
+            ++binding.table;
+        } else {
+            Decorate(id, spv::Decoration::Binding, binding.unified);
+            binding.unified += num_bindings;
+            Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        }
         Name(id, fmt::format("{}_{}{}", hw_stage, "img", images.size()));
         images.push_back({
             .data_types = &data_types,
@@ -1019,6 +1054,7 @@ void EmitContext::DefineImagesAndSamplers() {
             .view_type = sharp.GetViewType(image_desc.is_array),
             .is_integer = is_integer,
             .is_storage = is_storage,
+            .is_descriptor_array = image_desc.descriptor_count != 0,
             .mip_fallback_mode = mip_fallback_mode,
         });
         interfaces.push_back(id);

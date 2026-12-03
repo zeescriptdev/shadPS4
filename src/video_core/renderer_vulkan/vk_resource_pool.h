@@ -4,6 +4,7 @@
 #pragma once
 
 #include <deque>
+#include <map>
 #include <vector>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
@@ -75,6 +76,10 @@ public:
 
     vk::DescriptorSet Commit(vk::DescriptorSetLayout set_layout);
 
+    vk::DescriptorSetLayout GetTableLayout(u32 count);
+    vk::DescriptorSet AllocateTableSet(u32 count);
+    void FreeTableSet(u32 count, vk::DescriptorSet set);
+
 private:
     void CreateDescriptorPool();
 
@@ -87,6 +92,12 @@ private:
     std::deque<std::pair<vk::DescriptorPool, u64>> pending_pools;
     using DescSetBatch = boost::container::static_vector<vk::DescriptorSet, DescriptorSetBatch>;
     tsl::robin_map<u64, DescSetBatch> descriptor_sets;
+    struct TablePools {
+        std::vector<vk::DescriptorPool> pools;
+    };
+    std::map<u32, vk::UniqueDescriptorSetLayout> table_layouts;
+    std::map<u32, TablePools> table_pools;
+    std::map<u64, vk::DescriptorPool> table_set_pool;
 };
 
 } // namespace Vulkan

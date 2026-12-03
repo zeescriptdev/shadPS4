@@ -13,6 +13,8 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include <optional>
+#include "video_core/dbg_prof.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -20,6 +22,13 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
@@ -35,13 +44,16 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     return push_data;
 }
 
+static std::atomic<VideoCore::TextureCache*> dbg_texture_cache_ptr{nullptr};
+
 Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
                        AmdGpu::Liverpool* liverpool_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, page_manager{this},
       buffer_cache{instance, scheduler, runtime, liverpool_, texture_cache, page_manager},
       texture_cache{instance, scheduler, runtime, liverpool_, buffer_cache, page_manager},
       liverpool{liverpool_}, memory{Core::Memory::Instance()},
-      pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
+      pipeline_cache{instance, scheduler, liverpool, buffer_cache,
+                     buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()},
       submit_draw_interval{EmulatorSettings.GetSubmitDrawInterval()} {
@@ -49,6 +61,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         liverpool->BindRasterizer(this);
     }
     memory->SetRasterizer(this);
+    dbg_texture_cache_ptr = &texture_cache;
 
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         runtime.FlushBarriers();
@@ -107,6 +120,7 @@ bool Rasterizer::FilterDraw() {
 }
 
 void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+    DbgProf::Scope prof_scope{DbgProf::PrepareRenderState};
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = liverpool->regs;
@@ -185,7 +199,77 @@ void Rasterizer::EliminateFastClear() {
     ScopeMarkerEnd();
 }
 
+namespace {
+std::atomic<u64> dbg_flip_count{0};
+std::atomic<u64> dbg_prof_flips{0};
+std::array<std::atomic<u64>, 5> dbg_rebuild_reason{};
+std::atomic<u64> dbg_draw_count{0};
+std::atomic<u64> dbg_dispatch_count{0};
+std::atomic<u64> dbg_table_draw_count{0};
+std::atomic<s64> dbg_fps_last_ns{0};
+}
+
+static void DebugFpsTick() {
+    static const bool enabled = std::getenv("SHADPS4_DBG_FPS") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    s64 last = dbg_fps_last_ns.load();
+    if (last == 0) {
+        dbg_fps_last_ns.compare_exchange_strong(last, now);
+        return;
+    }
+    if (now - last >= 1000000000 && dbg_fps_last_ns.compare_exchange_strong(last, now)) {
+        const double seconds = double(now - last) / 1e9;
+        LOG_WARNING(Render_Vulkan,
+                    "DBG fps: flips={:.1f}/s draws={:.0f}/s dispatches={:.0f}/s table_draws={:.0f}/s",
+                    dbg_flip_count.exchange(0) / seconds, dbg_draw_count.exchange(0) / seconds,
+                    dbg_dispatch_count.exchange(0) / seconds,
+                    dbg_table_draw_count.exchange(0) / seconds);
+        if (DbgProf::Enabled()) {
+            auto& prof = DbgProf::Get();
+            const double flips = std::max(1.0, double(dbg_prof_flips.exchange(0)));
+            std::string line;
+            for (u32 c = 0; c < DbgProf::Count; ++c) {
+                const u64 ns = prof.ns[c].exchange(0);
+                const u64 calls = prof.calls[c].exchange(0);
+                if (calls == 0) {
+                    continue;
+                }
+                line += fmt::format(" {}={:.2f}ms/{:.1f}", DbgProf::Names[c], ns / 1e6 / flips,
+                                    calls / flips);
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "DBG prof (ms/frame,calls/frame, frames={:.0f}):{} rebuild_reason/frame: "
+                        "new={:.1f} gen={:.1f} frame={:.1f} tex_epoch={:.1f} layout={:.1f} "
+                        "epoch_src/frame register={:.1f} unregister={:.1f} cpu_inval={:.1f} "
+                        "gpu_dirty={:.1f}",
+                        flips, line, dbg_rebuild_reason[0].exchange(0) / flips,
+                        dbg_rebuild_reason[1].exchange(0) / flips,
+                        dbg_rebuild_reason[2].exchange(0) / flips,
+                        dbg_rebuild_reason[3].exchange(0) / flips,
+                        dbg_rebuild_reason[4].exchange(0) / flips,
+                        dbg_texture_cache_ptr.load() ? dbg_texture_cache_ptr.load()->EpochSource(0) / flips : 0.0,
+                        dbg_texture_cache_ptr.load() ? dbg_texture_cache_ptr.load()->EpochSource(1) / flips : 0.0,
+                        dbg_texture_cache_ptr.load() ? dbg_texture_cache_ptr.load()->EpochSource(2) / flips : 0.0,
+                        dbg_texture_cache_ptr.load() ? dbg_texture_cache_ptr.load()->EpochSource(3) / flips : 0.0);
+        }
+    }
+}
+
+void DebugCountFlip() {
+    ++dbg_flip_count;
+    ++dbg_prof_flips;
+    DebugFpsTick();
+}
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+    DbgProf::Scope prof_scope{DbgProf::Draw};
+    ++dbg_draw_count;
+    DebugFpsTick();
     RENDERER_TRACE;
 
     FlushPeriodically();
@@ -196,7 +280,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     const auto& regs = liverpool->regs;
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
+    const GraphicsPipeline* pipeline = [&] {
+        DbgProf::Scope prof_get{DbgProf::GetPipeline};
+        return pipeline_cache.GetGraphicsPipeline();
+    }();
     if (!pipeline) {
         return;
     }
@@ -216,7 +303,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         runtime.FlushBarriers();
     }
 
-    pipeline->BindResources(set_writes, push_data);
+    {
+        DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
+        pipeline->BindResources(set_writes, push_data, table_sets);
+    }
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
 
@@ -226,6 +316,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
+    std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DrawCall};
 
     if (is_indexed) {
         cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
@@ -236,13 +327,17 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     DebugState.IncDrawCall();
 
+    prof_call.reset();
     ResetBindings(false);
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
+    DbgProf::Scope prof_scope{DbgProf::Draw};
     RENDERER_TRACE;
+    ++dbg_draw_count;
+    DebugFpsTick();
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
@@ -256,7 +351,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .instance_sgpr_offset = instance_sgpr_offset,
         .is_indirect = true,
     };
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
+    const GraphicsPipeline* pipeline = [&] {
+        DbgProf::Scope prof_get{DbgProf::GetPipeline};
+        return pipeline_cache.GetGraphicsPipeline(params);
+    }();
     if (!pipeline) {
         return;
     }
@@ -290,12 +388,16 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         runtime.FlushBarriers();
     }
 
-    pipeline->BindResources(set_writes, push_data);
+    {
+        DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
+        pipeline->BindResources(set_writes, push_data, table_sets);
+    }
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
+    std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DrawCall};
 
     if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
@@ -319,17 +421,24 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         DebugState.IncDrawCall();
     }
 
+    prof_call.reset();
     ResetBindings(false);
 }
 
 void Rasterizer::DispatchDirect() {
+    DbgProf::Scope prof_scope{DbgProf::Dispatch};
+    ++dbg_dispatch_count;
+    DebugFpsTick();
     RENDERER_TRACE;
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
 
     const auto& cs_program = liverpool->GetCsRegs();
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    const ComputePipeline* pipeline = [&] {
+        DbgProf::Scope prof_get{DbgProf::GetPipeline};
+        return pipeline_cache.GetComputePipeline();
+    }();
     if (!pipeline) {
         return;
     }
@@ -348,24 +457,35 @@ void Rasterizer::DispatchDirect() {
     }
 
     scheduler.EndRendering();
-    pipeline->BindResources(set_writes, push_data);
+    {
+        DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
+        pipeline->BindResources(set_writes, push_data, table_sets);
+    }
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+    std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DispatchCall};
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     DebugState.IncDispatch();
 
+    prof_call.reset();
     ResetBindings(true);
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+    DbgProf::Scope prof_scope{DbgProf::Dispatch};
+    ++dbg_dispatch_count;
+    DebugFpsTick();
     RENDERER_TRACE;
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
 
     const auto& cs_program = liverpool->GetCsRegs();
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    const ComputePipeline* pipeline = [&] {
+        DbgProf::Scope prof_get{DbgProf::GetPipeline};
+        return pipeline_cache.GetComputePipeline();
+    }();
     if (!pipeline) {
         return;
     }
@@ -383,13 +503,18 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
 
     scheduler.EndRendering();
-    pipeline->BindResources(set_writes, push_data);
+    {
+        DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
+        pipeline->BindResources(set_writes, push_data, table_sets);
+    }
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+    std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DispatchCall};
     cmdbuf.dispatchIndirect(buffer->Handle(), base);
     DebugState.IncDispatch();
 
+    prof_call.reset();
     ResetBindings(true);
 }
 
@@ -417,18 +542,183 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
+struct DbgLastTable {
+    const Shader::Info* info{};
+    u32 image_index{};
+};
+static DbgLastTable dbg_last_table;
+static u64 dbg_current_tick = 0;
+static std::map<u64, u32> dbg_index_bufs;
+
 void Rasterizer::OnSubmit() {
     buffer_cache.TickFrame();
+    pipeline_cache.OnSubmit();
+    if (const auto dump_dir = texture_cache.DebugDumpRenderTargets(); !dump_dir.empty()) {
+        DebugDumpTables(dump_dir);
+    }
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
+}
+
+void Rasterizer::DebugDumpTables(const std::string& dir) {
+    namespace fs = std::filesystem;
+    auto write_file = [&](const std::string& name, const void* data, u64 size) {
+        std::ofstream out{fs::path{dir} / name, std::ios::binary};
+        out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    };
+    std::ofstream meta{fs::path{dir} / "table_meta.txt"};
+    auto* memory = Core::Memory::Instance();
+    if (dbg_last_table.info) {
+        const auto& info = *dbg_last_table.info;
+        const auto& image = info.images[dbg_last_table.image_index];
+        const auto table = image.descriptor_table.GetSharp(info);
+        const u64 base = table.base_address;
+        const u64 size = table.GetSize();
+        const bool modified = buffer_cache.IsRegionGpuModified(base, size);
+        std::vector<u8> guest(size);
+        const bool guest_ok = memory->IsValidGpuMapping(base, size) &&
+                              (memory->CopySparseMemory(base, guest.data(), size), true);
+        std::vector<u8> readdesc(size);
+        const bool readdesc_ok =
+            info.read_descriptor_memory && info.read_descriptor_memory(base, readdesc.data(), size);
+        if (guest_ok) {
+            write_file("table_guest.bin", guest.data(), size);
+        }
+        if (readdesc_ok) {
+            write_file("table_readdesc.bin", readdesc.data(), size);
+        }
+        const u32 flat_offset = image.sharp_fetch.offsets[0];
+        const u64 flat_dwords = u64{image.descriptor_count} * 8;
+        if (flat_offset + flat_dwords <= info.flattened_ud_buf.size()) {
+            write_file("table_flat.bin", info.flattened_ud_buf.data() + flat_offset,
+                       flat_dwords * 4);
+        }
+        meta << fmt::format(
+            "table_addr={:#x} size={:#x} stride_dw={} offset_dw={} count={} shader={:#x} "
+            "gpu_modified={} guest_ok={} readdesc_ok={} flat_offset_dw={}\n",
+            base, size, image.descriptor_stride_dw, image.descriptor_offset_dw,
+            image.descriptor_count - 1, info.pgm_hash, modified, guest_ok, readdesc_ok,
+            flat_offset);
+    } else {
+        meta << "no table bound\n";
+    }
+    for (const auto& [addr, size] : dbg_index_bufs) {
+        const u64 dump_size = std::min<u64>(size, 8u << 20);
+        const u64 gpu_dump_size = std::min<u64>(size, 32u << 20);
+        const bool modified = buffer_cache.IsRegionGpuModified(addr, gpu_dump_size);
+        bool ok = memory->IsValidGpuMapping(addr, gpu_dump_size);
+        if (ok) {
+            std::vector<u8> data(gpu_dump_size);
+            memory->CopySparseMemory(addr, data.data(), gpu_dump_size);
+            write_file(fmt::format("index_buffer_{:x}_cpu.bin", addr), data.data(), gpu_dump_size);
+            buffer_cache.ReadMemory(addr, gpu_dump_size, false, false, true);
+            memory->CopySparseMemory(addr, data.data(), gpu_dump_size);
+            write_file(fmt::format("index_buffer_{:x}_gpu.bin", addr), data.data(), gpu_dump_size);
+        }
+        const bool modified_after = buffer_cache.IsRegionGpuModified(addr, gpu_dump_size);
+        meta << fmt::format("index_buffer addr={:#x} size={:#x} dumped={:#x} gpu_modified_before={} "
+                            "gpu_modified_after_readback={} ok={}\n",
+                            addr, size, gpu_dump_size, modified, modified_after, ok);
+    }
+}
+
+void Rasterizer::DebugProbeIndexBuffer(const Shader::Info& stage) {
+    static const bool enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
+    static std::set<u64> probed;
+    if (!enabled || probed.size() >= 24 || stage.dbg_index_buffers.empty() ||
+        !probed.insert(stage.pgm_hash).second) {
+        return;
+    }
+    constexpr VAddr base = 0xa019000000ull;
+    constexpr u64 size = 16u << 20;
+    auto* memory = Core::Memory::Instance();
+    const bool modified = buffer_cache.IsRegionGpuModified(base, size);
+    std::vector<u32> data(size / 4);
+    memory->CopySparseMemory(base, reinterpret_cast<u8*>(data.data()), size);
+    std::string before;
+    for (u32 slot = 0; slot < 4; ++slot) {
+        u64 nonzero = 0;
+        for (u64 i = 0; i < (1u << 20); ++i) {
+            nonzero += data[slot * (1u << 20) + i] != 0;
+        }
+        before += fmt::format(" {}", nonzero);
+    }
+    buffer_cache.ReadMemory(base, size, false, false, true);
+    memory->CopySparseMemory(base, reinterpret_cast<u8*>(data.data()), size);
+    std::string after;
+    for (u32 slot = 0; slot < 4; ++slot) {
+        u64 nonzero = 0;
+        for (u64 i = 0; i < (1u << 20); ++i) {
+            nonzero += data[slot * (1u << 20) + i] != 0;
+        }
+        after += fmt::format(" {}", nonzero);
+    }
+    LOG_WARNING(Render_Vulkan,
+                "DBG index probe at draw: shader={:#x} gpu_modified={} nonzero_per_4MB_slot "
+                "before_readback=[{} ] after_readback=[{} ]",
+                stage.pgm_hash, modified, before, after);
 }
 
 void Rasterizer::OnFence() {
     texture_cache.ProcessDownloadImages();
 }
 
+static void DebugTableStats(const Shader::Info& stage) {
+    static const bool enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    static std::set<std::pair<u64, u32>> logged_buffers;
+    for (u32 b = 0; b < stage.buffers.size(); ++b) {
+        const auto sharp = stage.buffers[b].GetSharp(stage);
+        const u64 base_address = sharp.base_address;
+        const u64 size = sharp.GetSize();
+        if (base_address < 0xa019000000ull + 0x2000000ull && base_address + size > 0xa019000000ull &&
+            logged_buffers.insert({stage.pgm_hash, b}).second) {
+            LOG_WARNING(Render_Vulkan,
+                        "DBG index-range buffer: shader={:#x} stage={} binding={} base={:#x} "
+                        "size={:#x} is_written={}",
+                        stage.pgm_hash, static_cast<u32>(stage.hw_stage), b, base_address, size,
+                        stage.buffers[b].is_written);
+        }
+    }
+    for (const auto& image_desc : stage.images) {
+        if (image_desc.descriptor_count == 0) {
+            continue;
+        }
+        dbg_last_table = {&stage, static_cast<u32>(&image_desc - stage.images.data())};
+    }
+    static std::set<std::tuple<u64, u32, u64>> logged_bases;
+    static std::map<u64, u32> bases_per_shader;
+    for (u32 n = 0; n < stage.dbg_index_buffers.size(); ++n) {
+        const auto& entry = stage.dbg_index_buffers[n];
+        AmdGpu::Buffer buf{};
+        if (entry.is_binding) {
+            if (entry.binding < stage.buffers.size()) {
+                buf = stage.buffers[entry.binding].GetSharp(stage);
+            }
+        } else {
+            buf = entry.resource.GetSharp(stage);
+        }
+        const u64 base_address = buf.base_address;
+        if (base_address != 0) {
+            dbg_index_bufs[base_address] = buf.GetSize();
+        }
+        if (bases_per_shader[stage.pgm_hash] < 8 &&
+            logged_bases.insert({stage.pgm_hash, n, base_address}).second) {
+            ++bases_per_shader[stage.pgm_hash];
+            LOG_WARNING(Render_Vulkan,
+                        "DBG index buffer base: shader={:#x} n={} is_binding={} binding={} "
+                        "base={:#x} size={:#x} tick={}",
+                        stage.pgm_hash, n, entry.is_binding, entry.binding, base_address,
+                        buf.GetSize(), dbg_current_tick);
+        }
+    }
+}
+
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
+    DbgProf::Scope prof_scope{DbgProf::BindResources};
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
@@ -439,6 +729,21 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     buffer_infos.clear();
     image_infos.clear();
     stage_image_writes.clear();
+    table_sets.clear();
+
+    size_t num_image_descriptors{};
+    for (const auto* stage : pipeline->GetStages()) {
+        if (stage) {
+            num_image_descriptors += stage->samplers.size();
+            for (const auto& image : stage->images) {
+                if (image.descriptor_count == 0) {
+                    num_image_descriptors += image.ActiveBindings(*stage);
+                }
+            }
+        }
+    }
+    image_infos.reserve(num_image_descriptors);
+    image_bindings.resize(num_image_descriptors);
 
     bool uses_dma = false;
     u32 num_images = 0;
@@ -450,14 +755,25 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         if (!stage) {
             continue;
         }
-        set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
+        size_t num_plain_images = 0;
+        for (const auto& image : stage->images) {
+            num_plain_images += image.descriptor_count == 0;
+        }
+        set_writes.resize(set_writes.size() + stage->buffers.size() + num_plain_images +
                           stage->samplers.size());
         BindBuffers(*stage, binding, push_data);
         PrepareTextures(*stage, binding, num_images);
+        dbg_current_tick = scheduler.CurrentTick();
+        for (const auto& table_image : stage->images) {
+            if (table_image.descriptor_count != 0) {
+                ++dbg_table_draw_count;
+                break;
+            }
+        }
+        DebugTableStats(*stage);
         uses_dma |= stage->uses_dma;
     }
     BindTextures(num_images);
-
     if (uses_dma) {
         buffer_cache.SynchronizeDmaBuffers();
     }
@@ -466,6 +782,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 }
 
 void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
+    DbgProf::Scope prof_scope{DbgProf::VertexIndexBind};
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     const auto& regs = liverpool->regs;
     VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
@@ -569,6 +886,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
 }
 
 void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
+    DbgProf::Scope prof_scope{DbgProf::VertexIndexBind};
     const auto& regs = liverpool->regs;
 
     // Figure out index type and size.
@@ -611,6 +929,7 @@ void Rasterizer::BindIndexBuffer(u32 index_offset, bool is_indirect) {
 }
 
 void Rasterizer::ResetBindings(bool is_compute) {
+    DbgProf::Scope prof_scope{DbgProf::ResetBindings};
     for (auto& image_id : bound_images) {
         auto& image = texture_cache.GetImage(image_id);
         if (image.binding.is_target || image.binding.is_storage) {
@@ -787,6 +1106,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
+    DbgProf::Scope prof_scope{DbgProf::BindBuffers};
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
     const u64 alignment = instance.StorageMinAlignment();
     for (const auto& desc : stage.buffers) {
@@ -802,7 +1122,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(), src_access);
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
-                const u32 ubo_size = stage.flattened_ud_buf.size() * sizeof(u32);
+                const u32 ubo_size =
+                    std::max(1u, std::min<u32>(stage.DeviceFlatDwords(), stage.flattened_ud_buf.size())) *
+                    sizeof(u32);
+                DbgProf::Scope prof_flat{DbgProf::FlatbufCopy};
                 const u64 offset =
                     vk_buffer.Copy(stage.flattened_ud_buf.data(), ubo_size, alignment);
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
@@ -844,8 +1167,17 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             }
         } else {
             const auto vsharp = desc.GetSharp(stage);
-            const u64 size =
+            std::optional<DbgProf::Scope> prof_mapped{std::in_place, DbgProf::MappedCalc};
+            const u64 clamped_size =
                 vsharp.base_address != 0 ? MappedSize(vsharp.base_address, vsharp.GetSize()) : 0;
+            const u64 extent_size =
+                vsharp.base_address != 0 ? MappedExtent(vsharp.base_address, vsharp.GetSize()) : 0;
+            prof_mapped.reset();
+            if (vsharp.base_address != 0) {
+                DebugLogMappedClamp(stage, vsharp.base_address, vsharp.GetSize(), clamped_size,
+                                    extent_size);
+            }
+            const u64 size = desc.is_written ? clamped_size : extent_size;
             if (size == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
@@ -873,8 +1205,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 bound_buffers.emplace_back(buffer, offset, size, src_access);
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
+                    DbgProf::Scope prof_inv{DbgProf::InvalidateFromGpu};
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
                 }
+                DbgProf::Scope prof_acc{DbgProf::BufAccessed};
                 needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
             }
         }
@@ -890,86 +1224,119 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     }
 }
 
+void Rasterizer::ResolveImageBinding(const Shader::Info& stage,
+                                     const Shader::ImageResource& image_desc, u32 image_idx,
+                                     u32 i, const AmdGpu::Image& representative,
+                                     ImageBinding& out) {
+    const u32 num_bindings = image_desc.NumBindings(stage);
+    const auto tsharp = image_desc.GetSharp(stage, image_desc.descriptor_count != 0 ? i : 0);
+    const auto data_fmt = tsharp.GetDataFmt();
+    const auto num_fmt = tsharp.GetNumberFmt();
+    if (image_desc.descriptor_count != 0 && tsharp) {
+        if (tsharp.GetViewType(image_desc.is_array) !=
+                representative.GetViewType(image_desc.is_array) ||
+            AmdGpu::IsInteger(num_fmt) != AmdGpu::IsInteger(representative.GetNumberFmt()) ||
+            tsharp.GetNumberConversion() != representative.GetNumberConversion()) {
+            static std::set<std::pair<u64, u32>> reported;
+            if (reported.insert({stage.pgm_hash, image_idx}).second) {
+                LOG_WARNING(Render_Vulkan,
+                            "Incompatible image descriptor array element {} in shader {:#x} "
+                            "resource {}, further mismatches are not reported",
+                            i, stage.pgm_hash, image_idx);
+            }
+            out.image_id = {};
+            return;
+        }
+    }
+    if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
+        out.image_id = {};
+        return;
+    }
+
+    if (!memory->IsValidGpuMapping(tsharp.Address(), 0) || !magic_enum::enum_contains(data_fmt) ||
+        !magic_enum::enum_contains(num_fmt)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
+                    "data_format={}, num_format={}",
+                    tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
+                    static_cast<u32>(num_fmt));
+        out.image_id = {};
+        return;
+    }
+
+    const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
+    auto& [image_id, desc] = out;
+    std::construct_at(&desc, tsharp, image_desc);
+
+    if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
+        ASSERT(num_bindings == 1);
+        desc.view_info.range.base.level += image_desc.constant_mip_index;
+        desc.view_info.range.extent.levels = 1;
+    } else if (mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
+        desc.view_info.range.base.level += i;
+        desc.view_info.range.extent.levels = 1;
+    }
+
+    image_id = texture_cache.FindImage(desc);
+    auto* image = &texture_cache.GetImage(image_id);
+    if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
+        // If this image has an associated depth image, it's a stencil attachment.
+        // Redirect the access to the actual depth-stencil buffer.
+        image_id = depth_image_id;
+        image = &texture_cache.GetImage(image_id);
+    }
+    if (desc.IsSubrectTexture(image->info)) {
+        return;
+    }
+    if (image->binding.is_bound) {
+        // The image is already bound. In case if it is about to be used as storage we
+        // need to force general layout on it.
+        image->binding.force_general |= image_desc.is_written;
+    }
+    image->binding.is_bound = 1u;
+}
+
 void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                                  u32& num_images) {
+    DbgProf::Scope prof_scope{DbgProf::PrepareTextures};
+    u32 num_plain_images = 0;
+    for (const auto& image : stage.images) {
+        num_plain_images += image.descriptor_count == 0;
+    }
     auto& stage_writes = stage_image_writes.emplace_back(StageImageWrites{
         .first_image_binding = num_images,
         .first_set_write = set_write_index,
-        .num_set_writes = static_cast<u32>(stage.images.size()),
+        .num_set_writes = num_plain_images,
     });
     set_write_index += stage_writes.num_set_writes;
+    u32 write_slot = 0;
 
     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
-    const auto write_image_descriptor = [&](u32 image_idx, u32 array_size, bool is_storage) {
-        auto& set_write = set_writes[stage_writes.first_set_write + image_idx];
+    const auto write_image_descriptor = [&](u32 array_size, u32 span, bool is_storage) {
+        auto& set_write = set_writes[stage_writes.first_set_write + write_slot++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified;
         set_write.dstArrayElement = 0;
         set_write.descriptorCount = array_size;
         set_write.descriptorType =
             is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
-        binding.unified += array_size;
+        binding.unified += span;
     };
 
     for (u32 image_idx = 0; image_idx < stage.images.size(); ++image_idx) {
         const auto& image_desc = stage.images[image_idx];
-        const auto tsharp = image_desc.GetSharp(stage);
-        const auto data_fmt = tsharp.GetDataFmt();
-        const auto num_fmt = tsharp.GetNumberFmt();
-        if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
-            image_bindings[num_images++].image_id = {};
-            write_image_descriptor(image_idx, 1, image_desc.is_written);
+        if (image_desc.descriptor_count != 0) {
+            table_sets.push_back(AcquireTableSet(stage, image_desc));
             continue;
         }
-
-        if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-            !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt)) {
-            LOG_WARNING(Render_Vulkan,
-                        "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
-                        "data_format={}, num_format={}",
-                        tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
-                        static_cast<u32>(num_fmt));
-            image_bindings[num_images++].image_id = {};
-            write_image_descriptor(image_idx, 1, image_desc.is_written);
-            continue;
-        }
-
-        const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
         const u32 num_bindings = image_desc.NumBindings(stage);
-
-        for (auto i = 0; i < num_bindings; i++) {
-            auto& [image_id, desc] = image_bindings[num_images++];
-            std::construct_at(&desc, tsharp, image_desc);
-
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
-                ASSERT(num_bindings == 1);
-                desc.view_info.range.base.level += image_desc.constant_mip_index;
-                desc.view_info.range.extent.levels = 1;
-            } else if (mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
-                desc.view_info.range.base.level += i;
-                desc.view_info.range.extent.levels = 1;
-            }
-
-            image_id = texture_cache.FindImage(desc);
-            auto* image = &texture_cache.GetImage(image_id);
-            if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
-                // If this image has an associated depth image, it's a stencil attachment.
-                // Redirect the access to the actual depth-stencil buffer.
-                image_id = depth_image_id;
-                image = &texture_cache.GetImage(image_id);
-            }
-            if (desc.IsSubrectTexture(image->info)) {
-                continue;
-            }
-            if (image->binding.is_bound) {
-                // The image is already bound. In case if it is about to be used as storage we
-                // need to force general layout on it.
-                image->binding.force_general |= image_desc.is_written;
-            }
-            image->binding.is_bound = 1u;
+        const u32 active_bindings = image_desc.ActiveBindings(stage);
+        for (u32 i = 0; i < active_bindings; ++i) {
+            ResolveImageBinding(stage, image_desc, image_idx, i, AmdGpu::Image{},
+                                image_bindings[num_images++]);
         }
 
-        write_image_descriptor(image_idx, num_bindings, image_desc.is_written);
+        write_image_descriptor(active_bindings, num_bindings, image_desc.is_written);
     }
 
     for (const auto& sampler : stage.samplers) {
@@ -999,11 +1366,187 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
     }
 }
 
-void Rasterizer::BindTextures(u32 num_images) {
-    const u32 first_image_info = image_infos.size();
+vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
+                                              const Shader::ImageResource& image_desc) {
+    const u64 prof_start = DbgProf::Enabled() ? DbgProf::Now() : 0;
+    const auto prof_done = [&](DbgProf::Cat cat) {
+        if (prof_start) {
+            DbgProf::Get().ns[cat].fetch_add(DbgProf::Now() - prof_start,
+                                             std::memory_order_relaxed);
+            DbgProf::Get().calls[cat].fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    auto& heap = pipeline_cache.GetDescHeap();
+    while (!pending_table_frees.empty() && scheduler.IsFree(pending_table_frees.front().tick)) {
+        heap.FreeTableSet(pending_table_frees.front().count, pending_table_frees.front().set);
+        pending_table_frees.pop_front();
+    }
+    while (!pending_table_buffers.empty() &&
+           scheduler.IsFree(pending_table_buffers.front().tick)) {
+        pending_table_buffers.pop_front();
+    }
 
-    for (u32 i = 0; i < num_images; ++i) {
-        auto& [image_id, desc] = image_bindings[i];
+    const auto table = image_desc.descriptor_table.GetSharp(stage);
+    const u32 count = image_desc.descriptor_count;
+    const u64 size = std::min<u64>(table.GetSize(), u64{count - 1} * image_desc.descriptor_stride_dw * 4);
+    const u32 flags = u32{image_desc.is_array} | (u32{image_desc.is_depth} << 1) |
+                      (u32{image_desc.is_r128} << 2) | (u32{image_desc.is_written} << 3) |
+                      (static_cast<u32>(image_desc.mip_fallback_mode) << 4);
+    const TableKey key{static_cast<u64>(table.base_address),
+                       size,
+                       image_desc.descriptor_stride_dw,
+                       image_desc.descriptor_offset_dw,
+                       count,
+                       image_desc.descriptor_expected_type,
+                       flags,
+                       static_cast<u32>(image_desc.post_op),
+                       image_desc.post_op_dw1_mask};
+    auto& resolved = resolved_tables[key];
+    const u64 generation = stage.TableGeneration(image_desc);
+    const u64 frame = pipeline_cache.FrameCounter();
+    const auto refresh_dirty = [&]() {
+        const u64 position = texture_cache.GpuDirtyPosition();
+        if (resolved.dirty_position == position) {
+            return true;
+        }
+        if (resolved.dirty_position < texture_cache.GpuDirtyBase()) {
+            return false;
+        }
+        for (u64 at = resolved.dirty_position; at < position; ++at) {
+            const auto image_id = texture_cache.GpuDirtyAt(at);
+            if (!resolved.image_set.contains(image_id)) {
+                continue;
+            }
+            auto& image = texture_cache.GetImage(image_id);
+            if (!image.IsRegistered()) {
+                return false;
+            }
+            const u64 saved_layout_epoch = VideoCore::Image::table_epoch;
+            texture_cache.UpdateImage(image_id);
+            const auto layout = image.info.props.is_depth
+                                    ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
+            needs_barrier |= runtime.Transit(&image, layout, vk::PipelineStageFlagBits2::eAllCommands,
+                                             vk::AccessFlagBits2::eShaderRead);
+            VideoCore::Image::table_epoch = saved_layout_epoch;
+        }
+        resolved.dirty_position = position;
+        return true;
+    };
+    if (resolved.set && generation != ~0ull && resolved.generation == generation &&
+        resolved.texture_epoch == texture_cache.Epoch() &&
+        resolved.layout_epoch == VideoCore::Image::table_epoch && refresh_dirty()) {
+        if (resolved.frame != frame) {
+            DbgProf::Scope prof_touch{DbgProf::TableTouch};
+            for (const auto image_id : resolved.images) {
+                texture_cache.TouchImageId(image_id);
+            }
+            resolved.frame = frame;
+        }
+        prof_done(DbgProf::TableHit);
+        return resolved.set;
+    }
+
+    if (DbgProf::Enabled()) {
+        const u32 reason = !resolved.set ? 0
+                           : generation == ~0ull || resolved.generation != generation ? 1
+                           : false                                                     ? 2
+                           : resolved.texture_epoch != texture_cache.Epoch()           ? 3
+                                                                                       : 4;
+        ++dbg_rebuild_reason[reason];
+    }
+    const u64 dirty_position_at_start = texture_cache.GpuDirtyPosition();
+    const u32 extent = stage.TableExtent(image_desc);
+    const u32 image_idx = static_cast<u32>(&image_desc - stage.images.data());
+    const AmdGpu::Image representative = image_desc.GetSharp(stage);
+    table_entries.resize(extent);
+    for (u32 i = 0; i < extent; ++i) {
+        ResolveImageBinding(stage, image_desc, image_idx, i, representative, table_entries[i]);
+    }
+    RefreshBoundImages(table_entries);
+    table_infos.clear();
+    table_infos.reserve(count);
+    u32 resolved_images = 0;
+    for (auto& entry : table_entries) {
+        resolved_images += entry.image_id ? 1 : 0;
+        table_infos.push_back(MakeImageInfo(entry, true));
+    }
+    table_infos.resize(count, vk::DescriptorImageInfo{VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                                      vk::ImageLayout::eGeneral});
+
+    if (!resolved.data || generation == ~0ull || resolved.data_generation != generation) {
+        const u64 bytes = u64{count} * 8 * sizeof(u32);
+        auto fresh = std::make_unique<VideoCore::Buffer>(
+            instance, 0, bytes, VideoCore::MemoryType::Stream, "TableRecords");
+        ASSERT_MSG(fresh->mapped_data.size() >= bytes, "Table record buffer is not host mapped");
+        const u32 first = image_desc.sharp_fetch.offsets[0];
+        ASSERT(stage.flattened_ud_buf.size() >= first + count * 8u);
+        std::memcpy(fresh->mapped_data.data(), stage.flattened_ud_buf.data() + first, bytes);
+        if (!fresh->is_coherent) {
+            fresh->Flush(0, bytes);
+        }
+        if (resolved.data) {
+            pending_table_buffers.push_back({scheduler.CurrentTick(), std::move(resolved.data)});
+        }
+        resolved.data = std::move(fresh);
+        resolved.data_generation = generation;
+    }
+
+    const vk::DescriptorSet set = heap.AllocateTableSet(count);
+    const vk::DescriptorBufferInfo record_info{resolved.data->Handle(), 0,
+                                               u64{count} * 8 * sizeof(u32)};
+    const std::array<vk::WriteDescriptorSet, 2> writes = {{
+        {
+            .dstSet = set,
+            .dstBinding = 0,
+            .dstArrayElement = 0,
+            .descriptorCount = count,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .pImageInfo = table_infos.data(),
+        },
+        {
+            .dstSet = set,
+            .dstBinding = 1,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .pBufferInfo = &record_info,
+        },
+    }};
+    instance.GetDevice().updateDescriptorSets(writes, {});
+    if (resolved.set) {
+        pending_table_frees.push_back({scheduler.CurrentTick(), resolved.count, resolved.set});
+    }
+    resolved.set = set;
+    resolved.count = count;
+    resolved.generation = generation;
+    resolved.frame = frame;
+    resolved.texture_epoch = texture_cache.Epoch();
+    resolved.layout_epoch = VideoCore::Image::table_epoch;
+    resolved.images.clear();
+    resolved.image_set.clear();
+    resolved.dirty_position = dirty_position_at_start;
+    for (const auto& entry : table_entries) {
+        if (entry.image_id) {
+            resolved.images.push_back(entry.image_id);
+            resolved.image_set.insert(entry.image_id);
+        }
+    }
+
+    prof_done(DbgProf::TableRebuild);
+    static const bool debug_enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
+    if (debug_enabled && (dbg_table_resolves++ % 64) == 0) {
+        LOG_WARNING(Render_Vulkan,
+                    "DBG table resolve: shader={:#x} table={:#x} count={} extent={} resolved={} "
+                    "generation={} resolves={}",
+                    stage.pgm_hash, static_cast<u64>(table.base_address), count, extent,
+                    resolved_images, generation, dbg_table_resolves);
+    }
+    return set;
+}
+
+void Rasterizer::RefreshBoundImages(std::span<ImageBinding> bindings) {
+    for (auto& [image_id, desc] : bindings) {
         if (!image_id) {
             continue;
         }
@@ -1014,8 +1557,7 @@ void Rasterizer::BindTextures(u32 num_images) {
         }
     }
 
-    for (u32 i = 0; i < num_images; ++i) {
-        auto& [image_id, desc] = image_bindings[i];
+    for (auto& [image_id, desc] : bindings) {
         if (!image_id) {
             continue;
         }
@@ -1025,69 +1567,76 @@ void Rasterizer::BindTextures(u32 num_images) {
             runtime.RefreshSubrect(image, desc.info);
         }
     }
+}
 
-    for (u32 i = 0; i < num_images; ++i) {
-        auto& [image_id, desc] = image_bindings[i];
-        bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
-        if (!image_id) {
-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+vk::DescriptorImageInfo Rasterizer::MakeImageInfo(ImageBinding& image_binding, bool table_image) {
+    auto& [image_id, desc] = image_binding;
+    const bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+    if (!image_id) {
+        return {VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral};
+    }
+    bound_images.emplace_back(image_id);
+
+    auto& image = texture_cache.GetImage(image_id);
+    DEBUG_ASSERT(image.IsRegistered());
+    image.table_bound |= table_image;
+
+    if (desc.IsSubrectTexture(image.info)) {
+        auto& backing = image.FindBacking({desc.info.size.width, desc.info.size.height, 1},
+                                          desc.info.num_samples);
+        ASSERT(backing.subrect_valid);
+        auto& view = image.FindView(desc.view_info, backing);
+        needs_barrier |= runtime.Transit(
+            &image, &backing, vk::ImageLayout::eShaderReadOnlyOptimal,
+            vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead);
+        return {VK_NULL_HANDLE, *view.image_view, vk::ImageLayout::eShaderReadOnlyOptimal};
+    }
+    auto& image_view = texture_cache.FindTexture(image_id, desc);
+    image.binding.is_storage |= is_storage;
+    const auto binding = image.binding;
+
+    // The image is either bound as storage in a separate descriptor or bound as render
+    // target in feedback loop. Depth images are excluded because they can't be bound as
+    // storage and feedback loop doesn't make sense for them
+    if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
+        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
+            needs_barrier |= runtime.Transit(
+                &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+                vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
         } else {
-            bound_images.emplace_back(image_id);
-
-            auto& image = texture_cache.GetImage(image_id);
-            DEBUG_ASSERT(image.IsRegistered());
-
-            if (desc.IsSubrectTexture(image.info)) {
-                auto& backing = image.FindBacking({desc.info.size.width, desc.info.size.height, 1},
-                                                  desc.info.num_samples);
-                ASSERT(backing.subrect_valid);
-                auto& view = image.FindView(desc.view_info, backing);
-                needs_barrier |= runtime.Transit(
-                    &image, &backing, vk::ImageLayout::eShaderReadOnlyOptimal,
-                    vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead);
-                image_infos.emplace_back(VK_NULL_HANDLE, *view.image_view,
-                                         vk::ImageLayout::eShaderReadOnlyOptimal);
-                continue;
-            }
-            auto& image_view = texture_cache.FindTexture(image_id, desc);
-            image.binding.is_storage |= is_storage;
-            const auto binding = image.binding;
-
-            // The image is either bound as storage in a separate descriptor or bound as render
-            // target in feedback loop. Depth images are excluded because they can't be bound as
-            // storage and feedback loop doesn't make sense for them
-            if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
-                if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
-                    needs_barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
-                        vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
-                } else {
-                    needs_barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                        desc.view_info.range);
-                }
-            } else {
-                if (is_storage) {
-                    needs_barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                        desc.view_info.range);
-                } else {
-                    const auto new_layout = image.info.props.is_depth
-                                                ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                                : vk::ImageLayout::eShaderReadOnlyOptimal;
-                    needs_barrier |= runtime.Transit(
-                        &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
-                }
-            }
-            image.usage.storage |= is_storage;
-            image.usage.texture |= !is_storage;
-
-            image_infos.emplace_back(VK_NULL_HANDLE, *image_view.image_view,
-                                     image.backing->state.layout);
+            needs_barrier |= runtime.Transit(
+                &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                desc.view_info.range);
         }
+    } else {
+        if (is_storage) {
+            needs_barrier |= runtime.Transit(
+                &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                desc.view_info.range);
+        } else {
+            const auto new_layout = image.info.props.is_depth
+                                        ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                        : vk::ImageLayout::eShaderReadOnlyOptimal;
+            needs_barrier |=
+                runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
+                                vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+        }
+    }
+    image.usage.storage |= is_storage;
+    image.usage.texture |= !is_storage;
+
+    return {VK_NULL_HANDLE, *image_view.image_view, image.backing->state.layout};
+}
+
+void Rasterizer::BindTextures(u32 num_images) {
+    DbgProf::Scope prof_scope{DbgProf::BindTextures};
+    const u32 first_image_info = image_infos.size();
+
+    RefreshBoundImages(std::span{image_bindings.data(), num_images});
+    for (u32 i = 0; i < num_images; ++i) {
+        image_infos.push_back(MakeImageInfo(image_bindings[i], false));
     }
 
     for (const auto& stage_writes : stage_image_writes) {
@@ -1101,6 +1650,7 @@ void Rasterizer::BindTextures(u32 num_images) {
 }
 
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+    DbgProf::Scope prof_scope{DbgProf::BeginRendering};
     attachment_feedback_loop = false;
     const auto& regs = liverpool->regs;
     const auto& key = pipeline->GetGraphicsKey();
@@ -1291,7 +1841,28 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
     ScopeMarkerEnd();
 }
 
+static void DebugIndexRangeWrite(const char* kind, VAddr dst, VAddr src, u32 num_bytes,
+                                 const char* path) {
+    static const bool enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
+    if (!enabled || dst >= 0xa019000000ull + 0x2000000ull || dst + num_bytes <= 0xa019000000ull) {
+        return;
+    }
+    static std::map<std::string, u64> counts;
+    const u64 count = counts[std::string{kind} + "/" + path]++;
+    if (count == 0 || count % 2000 == 0) {
+        LOG_WARNING(Render_Vulkan,
+                    "DBG index-range write: kind={} path={} dst={:#x} src={:#x} size={:#x} "
+                    "occurrence={}",
+                    kind, path, dst, src, num_bytes, count);
+    }
+}
+
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+    if (!is_gds) {
+        DebugIndexRangeWrite("fill", address, value, num_bytes,
+                             buffer_cache.IsRegionGpuModified(address, num_bytes) ? "gpu"
+                                                                                   : "host");
+    }
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
@@ -1313,6 +1884,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    if (!dst_gds) {
+        const bool host_copy = !buffer_cache.IsRegionGpuModified(dst, num_bytes) && !src_gds &&
+                               !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
+                               !texture_cache.FindImageFromRange(src, num_bytes);
+        DebugIndexRangeWrite("copy", dst, src, num_bytes, host_copy ? "host" : "gpu");
+    }
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
@@ -1368,6 +1945,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
+    DbgProf::Scope prof_read{DbgProf::ReadGuestFault};
     buffer_cache.ReadMemory(addr, size, false, false, assume_locks);
     return true;
 }
@@ -1396,6 +1974,47 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
     return std::min<u64>(size, it->upper() - addr);
 }
 
+u64 Rasterizer::MappedExtent(VAddr addr, u64 size) {
+    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    const auto it = mapped_ranges.find(addr);
+    if (it == mapped_ranges.end()) {
+        return 0;
+    }
+    const VAddr end = addr + size;
+    auto last = it;
+    for (auto next = std::next(it); next != mapped_ranges.end() && next->lower() < end; ++next) {
+        last = next;
+    }
+    return std::min<u64>(size, last->upper() - addr);
+}
+
+void Rasterizer::DebugLogMappedClamp(const Shader::Info& stage, VAddr base, u64 vsharp_size,
+                                     u64 clamped, u64 extent) {
+    static const bool enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
+    static std::set<std::pair<u64, u64>> logged;
+    if (!enabled || !logged.insert({stage.pgm_hash, base}).second) {
+        return;
+    }
+    const bool is_index_buffer = base == 0xa019000000ull;
+    if (!is_index_buffer && (extent <= clamped || extent - clamped <= 4096)) {
+        return;
+    }
+    u32 islands = 0;
+    std::string layout;
+    ForEachMappedRangeInRange(base, vsharp_size, [&](const auto& range) {
+        if (islands < 24) {
+            layout += fmt::format(" [{:#x}+{:#x}]", u64{range.lower()},
+                                  u64{range.upper() - range.lower()});
+        }
+        ++islands;
+    });
+    LOG_WARNING(Render_Vulkan,
+                "DBG mapped clamp: shader={:#x} stage={} base={:#x} vsharp_size={:#x} "
+                "clamped={:#x} extent={:#x} islands_in_range={} layout:{}",
+                stage.pgm_hash, static_cast<u32>(stage.hw_stage), base, vsharp_size, clamped,
+                extent, islands, layout);
+}
+
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};
@@ -1405,6 +2024,7 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
 
 void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
     page_manager.OnGpuMap(addr, size);
+    buffer_cache.InvalidateMemory(addr, size);
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
@@ -1417,6 +2037,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
+    DbgProf::Scope prof_scope{DbgProf::DynamicState};
     UpdateViewportScissorState();
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);

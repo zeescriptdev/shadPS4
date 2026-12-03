@@ -3,6 +3,9 @@
 
 #include <boost/container/small_vector.hpp>
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -47,6 +50,10 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         });
     }
     for (const auto& image : info->images) {
+        if (image.descriptor_count != 0) {
+            table_counts.push_back(image.descriptor_count);
+            continue;
+        }
         const u32 num_bindings = image.NumBindings(*info);
         bindings.push_back({
             .binding = binding,
@@ -76,6 +83,16 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     const auto flags = uses_push_descriptors
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};
+    if (const char* dump_dir = std::getenv("SHADPS4_RT_DUMP_DIR"); dump_dir && *dump_dir) {
+        std::ofstream layout_file{std::filesystem::path{dump_dir} / "last_pipeline" / "layout.txt"};
+        layout_file << fmt::format("push_descriptors={} binding_count_max={}\n",
+                                   uses_push_descriptors, binding);
+        for (const auto& entry : bindings) {
+            layout_file << fmt::format("binding={} type={} count={} stages={}\n", entry.binding,
+                                       vk::to_string(entry.descriptorType), entry.descriptorCount,
+                                       vk::to_string(entry.stageFlags));
+        }
+    }
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
         .flags = flags,
         .bindingCount = static_cast<u32>(bindings.size()),
@@ -89,10 +106,14 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                vk::to_string(descriptor_set_result));
     desc_layout = std::move(descriptor_set);
 
-    const vk::DescriptorSetLayout set_layout = *desc_layout;
+    boost::container::small_vector<vk::DescriptorSetLayout, 4> set_layouts;
+    set_layouts.push_back(*desc_layout);
+    for (const u32 table_count : table_counts) {
+        set_layouts.push_back(desc_heap.GetTableLayout(table_count));
+    }
     const vk::PipelineLayoutCreateInfo layout_info = {
-        .setLayoutCount = 1U,
-        .pSetLayouts = &set_layout,
+        .setLayoutCount = static_cast<u32>(set_layouts.size()),
+        .pSetLayouts = set_layouts.data(),
         .pushConstantRangeCount = 1U,
         .pPushConstantRanges = &push_constants,
     };

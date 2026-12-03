@@ -5,6 +5,9 @@
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
@@ -51,10 +54,14 @@ GraphicsPipeline::GraphicsPipeline(
         .size = sizeof(Shader::PushData),
     };
 
-    const vk::DescriptorSetLayout set_layout = *desc_layout;
+    boost::container::small_vector<vk::DescriptorSetLayout, 4> set_layouts;
+    set_layouts.push_back(*desc_layout);
+    for (const u32 table_count : table_counts) {
+        set_layouts.push_back(desc_heap.GetTableLayout(table_count));
+    }
     const vk::PipelineLayoutCreateInfo layout_info = {
-        .setLayoutCount = 1U,
-        .pSetLayouts = &set_layout,
+        .setLayoutCount = static_cast<u32>(set_layouts.size()),
+        .pSetLayouts = set_layouts.data(),
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &push_constants,
     };
@@ -501,6 +508,10 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
             });
         }
         for (const auto& image : stage->images) {
+            if (image.descriptor_count != 0) {
+                table_counts.push_back(image.descriptor_count);
+                continue;
+            }
             const u32 num_bindings = image.NumBindings(*stage);
             bindings.push_back({
                 .binding = binding,
@@ -524,6 +535,16 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     const auto flags = uses_push_descriptors
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};
+    if (const char* dump_dir = std::getenv("SHADPS4_RT_DUMP_DIR"); dump_dir && *dump_dir) {
+        std::ofstream layout_file{std::filesystem::path{dump_dir} / "last_pipeline" / "layout.txt"};
+        layout_file << fmt::format("push_descriptors={} binding_count_max={}\n",
+                                   uses_push_descriptors, binding);
+        for (const auto& entry : bindings) {
+            layout_file << fmt::format("binding={} type={} count={} stages={}\n", entry.binding,
+                                       vk::to_string(entry.descriptorType), entry.descriptorCount,
+                                       vk::to_string(entry.stageFlags));
+        }
+    }
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
         .flags = flags,
         .bindingCount = static_cast<u32>(bindings.size()),

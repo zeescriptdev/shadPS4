@@ -4,10 +4,12 @@
 #pragma once
 
 #include <algorithm>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <vector>
 #include <queue>
+#include <thread>
 
 #include "common/types.h"
 #include "core/libraries/audio/audioout.h"
@@ -128,6 +130,11 @@ struct Port {
     std::deque<AudioData> bed_queue;
     // Mixed stereo frames ready to be consumed by sceAudio3dPortPush.
     std::deque<AudioData> mixed_queue;
+    std::condition_variable_any work_cv;
+    std::condition_variable_any space_cv;
+    bool worker_stop{false};
+    bool output_busy{false};
+    std::jthread worker;
 };
 
 struct Audio3dState {

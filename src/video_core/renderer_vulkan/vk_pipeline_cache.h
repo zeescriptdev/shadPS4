@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <map>
+#include <tuple>
 #include <variant>
+#include <vector>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
@@ -30,6 +33,10 @@ struct Archive;
 
 namespace Shader {
 struct Info;
+}
+
+namespace VideoCore {
+class BufferCache;
 }
 
 namespace Vulkan {
@@ -72,8 +79,21 @@ struct DrawIndirectParams {
 
 class PipelineCache {
 public:
+    void OnSubmit() {
+        ++frame_counter;
+    }
+
+    [[nodiscard]] u64 FrameCounter() const noexcept {
+        return frame_counter;
+    }
+
+    [[nodiscard]] DescriptorHeap& GetDescHeap() noexcept {
+        return desc_heap;
+    }
+
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
-                           AmdGpu::Liverpool* liverpool, u32 sparse_page_shift);
+                           AmdGpu::Liverpool* liverpool, VideoCore::BufferCache& buffer_cache,
+                           u32 sparse_page_shift);
     ~PipelineCache();
 
     void WarmUp();
@@ -102,6 +122,22 @@ public:
     }
 
 private:
+    void InitializeDescriptorReader(Shader::Info& info);
+    Shader::Info::PackedTableRef AcquirePackedTable(VAddr address, u64 size, u32 stride_dw,
+                                                    u32 offset_dw, u32 count);
+
+    struct PackedTable {
+        std::vector<u32> packed;
+        std::vector<u32> scratch;
+        u64 generation{};
+        u32 extent{};
+        u64 refreshed_frame{~0ull};
+    };
+    std::map<std::tuple<VAddr, u64, u32, u32, u32>, PackedTable> packed_tables;
+    u64 frame_counter{};
+    std::map<u64, std::vector<u32>> dbg_spv;
+    void DebugCapturePipeline(bool is_compute);
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();
@@ -120,6 +156,7 @@ private:
     }
 
 private:
+    VideoCore::BufferCache& buffer_cache;
     const Instance& instance;
     Scheduler& scheduler;
     AmdGpu::Liverpool* liverpool;

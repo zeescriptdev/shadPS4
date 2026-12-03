@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <functional>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -63,6 +65,15 @@ struct InfoPersistent {
         : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
 };
 
+inline std::array<u8, 3> DbgShaderIdColor(u64 hash) {
+    u64 x = hash + 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return {static_cast<u8>(48 + (x & 0xff) % 160), static_cast<u8>(48 + ((x >> 8) & 0xff) % 160),
+            static_cast<u8>(48 + ((x >> 16) & 0xff) % 160)};
+}
+
 struct Info : InfoPersistent {
     struct AttributeFlags {
         bool Get(IR::Attribute attrib, u32 comp = 0) const {
@@ -99,8 +110,30 @@ struct Info : InfoPersistent {
         Qualifier auxiliary;
     };
 
+    std::function<bool(VAddr, void*, u64)> read_descriptor_memory;
+    struct TableState {
+        u32 flat_offset{};
+        u64 generation{~0ull};
+        u32 extent{};
+    };
+
+    struct PackedTableRef {
+        const u32* data{};
+        u64 generation{};
+        u32 extent{};
+    };
+    std::function<PackedTableRef(VAddr, u64, u32, u32, u32)> acquire_packed_table;
+    std::vector<TableState> table_states;
     std::span<const u32> user_data;
     std::vector<u32> flattened_ud_buf;
+    std::vector<u8> descriptor_scratch;
+    struct DbgIndexBuffer {
+        bool is_binding{};
+        u32 binding{};
+        BufferResource resource{};
+    };
+    std::vector<DbgIndexBuffer> dbg_index_buffers;
+    u32 dbg_table_site_counter{};
     PersistentSrtInfo srt_info;
 
     AttributeFlags loads{};
@@ -158,6 +191,7 @@ struct Info : InfoPersistent {
     bool has_movrel{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
+    u32 fs_manual_interp_mask{};
 
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
@@ -183,7 +217,14 @@ struct Info : InfoPersistent {
 
     void AddBindings(Backend::Bindings& bnd) const {
         bnd.buffer += buffers.size();
-        bnd.unified += buffers.size() + images.size() + samplers.size();
+        bnd.unified += buffers.size() + samplers.size();
+        for (const auto& image : images) {
+            if (image.descriptor_count != 0) {
+                bnd.table += 1;
+            } else {
+                bnd.unified += image.NumBindings(*this);
+            }
+        }
     }
 
     void RefreshFlatBuf() {
@@ -192,6 +233,116 @@ struct Info : InfoPersistent {
         std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
         if (srt_info.walker_func) {
             srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
+        }
+        for (const auto& image : images) {
+            if (image.descriptor_count != 0) {
+                RefreshImageDescriptorTable(image);
+            }
+        }
+    }
+
+    u32 DeviceFlatDwords() const {
+        const u32 full = static_cast<u32>(flattened_ud_buf.size());
+        std::vector<std::pair<u32, u32>> regions;
+        for (const auto& image : images) {
+            if (image.descriptor_count != 0) {
+                regions.emplace_back(image.sharp_fetch.offsets[0], image.descriptor_count * 8);
+            }
+        }
+        if (regions.empty()) {
+            return full;
+        }
+        std::sort(regions.begin(), regions.end());
+        const u32 tail = regions.front().first;
+        u32 cursor = tail;
+        for (const auto& [offset, size] : regions) {
+            if (offset > cursor) {
+                return full;
+            }
+            cursor = std::max(cursor, offset + size);
+        }
+        return cursor == full ? tail : full;
+    }
+
+    TableState& FindTableState(u32 flat_offset) {
+        for (auto& state : table_states) {
+            if (state.flat_offset == flat_offset) {
+                return state;
+            }
+        }
+        return table_states.emplace_back(TableState{.flat_offset = flat_offset});
+    }
+
+    u64 TableGeneration(const ImageResource& image) const {
+        for (const auto& state : table_states) {
+            if (state.flat_offset == image.sharp_fetch.offsets[0]) {
+                return state.generation;
+            }
+        }
+        return ~0ull;
+    }
+
+    u32 TableExtent(const ImageResource& image) const {
+        const u32 full = image.descriptor_count - 1;
+        static const bool disabled = std::getenv("SHADPS4_DBG_NO_TABLE_CACHE") != nullptr ||
+                                     std::getenv("SHADPS4_DBG_NO_CHECKED_INDEX") != nullptr;
+        if (disabled) {
+            return full;
+        }
+        for (const auto& state : table_states) {
+            if (state.flat_offset == image.sharp_fetch.offsets[0]) {
+                return std::max(1u, std::min(full, state.extent));
+            }
+        }
+        return full;
+    }
+
+    void RefreshImageDescriptorTable(const ImageResource& image) {
+        if (!read_descriptor_memory) {
+            return;
+        }
+        auto* destination = flattened_ud_buf.data() + image.sharp_fetch.offsets[0];
+        const auto table = image.descriptor_table.GetSharp(*this);
+        const u64 record_size = u64{image.descriptor_stride_dw} * 4;
+        const u64 count = image.descriptor_count - 1;
+        const u64 size = std::min<u64>(table.GetSize(), count * record_size);
+        static const bool cache_disabled = std::getenv("SHADPS4_DBG_NO_TABLE_CACHE") != nullptr;
+        if (!cache_disabled && acquire_packed_table && table && table.base_address != 0 &&
+            size != 0 && record_size != 0) {
+            const auto ref = acquire_packed_table(table.base_address, size,
+                                                  image.descriptor_stride_dw,
+                                                  image.descriptor_offset_dw,
+                                                  static_cast<u32>(count));
+            if (ref.data) {
+                auto& state = FindTableState(image.sharp_fetch.offsets[0]);
+                if (state.generation != ref.generation) {
+                    std::copy_n(ref.data, count * 8, destination);
+                    std::fill_n(destination + count * 8, 8, 0u);
+                    state.generation = ref.generation;
+                }
+                state.extent = ref.extent;
+                return;
+            }
+        }
+        std::fill_n(destination, image.descriptor_count * 8, 0u);
+        if (!table || table.base_address == 0 || size == 0 || record_size == 0) {
+            return;
+        }
+        constexpr u64 SlotBytes = 8 * sizeof(u32);
+        const u64 offset_bytes = u64{image.descriptor_offset_dw} * 4;
+        if (record_size == SlotBytes && offset_bytes == 0) {
+            if (!read_descriptor_memory(table.base_address, destination, size)) {
+                std::fill_n(destination, image.descriptor_count * 8, 0u);
+            }
+            return;
+        }
+        descriptor_scratch.resize(size);
+        if (!read_descriptor_memory(table.base_address, descriptor_scratch.data(), size)) {
+            return;
+        }
+        for (u64 i = 0; i < count && (i + 1) * record_size <= size; ++i) {
+            std::memcpy(destination + i * 8,
+                        descriptor_scratch.data() + i * record_size + offset_bytes, SlotBytes);
         }
     }
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/dbg_prof.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -105,6 +106,7 @@ vk::CommandBuffer Scheduler::UploadCommandBuffer() {
 }
 
 void Scheduler::Flush(SubmitInfo& info) {
+    DbgProf::Scope prof_flush{DbgProf::Flush};
     // When flushing, we only send data to the driver; no waiting is necessary.
     SubmitExecution(info);
 }
@@ -115,6 +117,7 @@ void Scheduler::Flush() {
 }
 
 void Scheduler::Finish() {
+    DbgProf::Scope prof_finish{DbgProf::Finish};
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitInfo info{};
@@ -123,6 +126,7 @@ void Scheduler::Finish() {
 }
 
 void Scheduler::Wait(u64 tick) {
+    DbgProf::Scope prof_wait{DbgProf::Wait};
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         SubmitInfo info{};

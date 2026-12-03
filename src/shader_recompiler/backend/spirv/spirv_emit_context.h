@@ -288,6 +288,7 @@ public:
         AmdGpu::ImageType view_type;
         bool is_integer = false;
         bool is_storage = false;
+        bool is_descriptor_array = false;
         MipStorageFallbackMode mip_fallback_mode{};
     };
 
@@ -394,6 +395,13 @@ public:
     boost::container::small_vector<TextureDefinition, 8> images;
     boost::container::small_vector<Id, 4> samplers;
     std::unordered_map<u32, Id> first_to_last_label_map;
+
+    struct TableBufferDefinition {
+        u32 flat_base;
+        Id id;
+        Id pointer_type;
+    };
+    boost::container::small_vector<TableBufferDefinition, 4> table_buffers;
 
     size_t flatbuf_index{};
     size_t bda_pagetable_index{};

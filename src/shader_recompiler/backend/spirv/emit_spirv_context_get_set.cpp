@@ -70,6 +70,22 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
     return result;
 }
 
+Id EmitReadConstArray(EmitContext& ctx, u32 base, Id offset, u32 count) {
+    const Id valid = ctx.OpULessThan(ctx.U1[1], offset, ctx.ConstU32(count));
+    const Id safe_offset = ctx.OpSelect(ctx.U32[1], valid, offset, ctx.u32_zero_value);
+    for (const auto& table : ctx.table_buffers) {
+        if (table.flat_base == base) {
+            const Id ptr{
+                ctx.OpAccessChain(table.pointer_type, table.id, ctx.u32_zero_value, safe_offset)};
+            const Id loaded = ctx.OpLoad(ctx.U32[1], ptr);
+            return ctx.OpSelect(ctx.U32[1], valid, loaded, ctx.u32_zero_value);
+        }
+    }
+    const Id value =
+        ctx.EmitFlatbufferLoad(ctx.OpIAdd(ctx.U32[1], ctx.ConstU32(base), safe_offset));
+    return ctx.OpSelect(ctx.U32[1], valid, value, ctx.u32_zero_value);
+}
+
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
     if (IR::IsParam(attr)) {
         const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};

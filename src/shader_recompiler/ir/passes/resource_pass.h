@@ -30,6 +30,10 @@ struct SharpReference {
 struct ResourceDiscovery {
     IR::Inst* user{};
     std::array<SharpReference, 2> sharps;
+    SharpReference image_array_buffer{};
+    IR::Value image_array_index{};
+    u32 image_array_stride_dw{};
+    u32 image_array_offset_dw{};
 };
 using ResourceDiscoveryList = boost::container::small_vector<ResourceDiscovery, 32>;
 

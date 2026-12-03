@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <deque>
+#include <map>
+#include <tuple>
 #include "common/recursive_lock.h"
 #include "common/sx_lock.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -76,6 +79,9 @@ public:
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
     bool IsMapped(VAddr addr, u64 size);
     u64 MappedSize(VAddr addr, u64 size);
+    u64 MappedExtent(VAddr addr, u64 size);
+    void DebugLogMappedClamp(const Shader::Info& stage, VAddr base, u64 vsharp_size,
+                             u64 clamped, u64 extent);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
     void UnmapMemory(VAddr addr, u64 size);
@@ -83,6 +89,8 @@ public:
     u64 Flush();
     void Finish();
     void OnSubmit();
+    void DebugDumpTables(const std::string& dir);
+    void DebugProbeIndexBuffer(const Shader::Info& stage);
     void OnFence();
 
     PipelineCache& GetPipelineCache() {
@@ -162,7 +170,15 @@ private:
         VideoCore::ImageId image_id;
         VideoCore::TextureCache::ImageDesc desc;
     };
-    std::array<ImageBinding, Shader::NUM_IMAGES> image_bindings;
+    std::vector<ImageBinding> image_bindings;
+
+    void ResolveImageBinding(const Shader::Info& stage, const Shader::ImageResource& image_desc,
+                             u32 image_idx, u32 i, const AmdGpu::Image& representative,
+                             ImageBinding& out);
+    void RefreshBoundImages(std::span<ImageBinding> bindings);
+    vk::DescriptorImageInfo MakeImageInfo(ImageBinding& binding, bool table_image);
+    vk::DescriptorSet AcquireTableSet(const Shader::Info& stage,
+                                      const Shader::ImageResource& image_desc);
 
     struct StageImageWrites {
         u32 first_image_binding;
@@ -174,7 +190,37 @@ private:
     std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
     ImageBinding db_desc;
 
-    boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
+    std::vector<vk::DescriptorImageInfo> image_infos;
+    using TableKey = std::tuple<u64, u64, u32, u32, u32, u32, u32, u32, u32>;
+    struct ResolvedTable {
+        vk::DescriptorSet set{};
+        u32 count{};
+        u64 generation{~0ull};
+        u64 frame{~0ull};
+        u64 texture_epoch{~0ull};
+        u64 layout_epoch{~0ull};
+        std::vector<VideoCore::ImageId> images;
+        absl::flat_hash_set<VideoCore::ImageId> image_set;
+        u64 dirty_position{};
+        std::unique_ptr<VideoCore::Buffer> data;
+        u64 data_generation{~0ull};
+    };
+    struct PendingTableFree {
+        u64 tick;
+        u32 count;
+        vk::DescriptorSet set;
+    };
+    std::map<TableKey, ResolvedTable> resolved_tables;
+    std::deque<PendingTableFree> pending_table_frees;
+    struct PendingTableBuffer {
+        u64 tick;
+        std::unique_ptr<VideoCore::Buffer> buffer;
+    };
+    std::deque<PendingTableBuffer> pending_table_buffers;
+    std::vector<ImageBinding> table_entries;
+    std::vector<vk::DescriptorImageInfo> table_infos;
+    boost::container::small_vector<vk::DescriptorSet, 4> table_sets;
+    u64 dbg_table_resolves{};
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
 
     struct BoundBuffer {

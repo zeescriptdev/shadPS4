@@ -205,6 +205,8 @@ public:
         u32 is_storage : 1;
         u32 force_general : 1;
     } binding{};
+    bool table_bound{};
+    static inline u64 table_epoch{};
 
 private:
     static Common::IncrementalIdProvider<u64> global_image_uid;

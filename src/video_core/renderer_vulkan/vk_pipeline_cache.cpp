@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/dbg_prof.h"
 #include <algorithm>
+#include <fstream>
+#include <filesystem>
+#include <cstdlib>
 #include <ranges>
 
 #include "common/hash.h"
@@ -9,12 +13,14 @@
 #include "common/path_util.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
+#include "core/memory/kernel.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pixel_format.h"
+#include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -34,7 +40,7 @@ constexpr static auto SpirvVersion1_6 = 0x00010600U;
 constexpr static std::array DescriptorHeapSizes = {
     vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
-    vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
+    vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 1048576},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
     vk::DescriptorPoolSize{vk::DescriptorType::eSampler, 1024},
 };
@@ -329,8 +335,10 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStag
 }
 
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
-                             AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
-    : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
+                             AmdGpu::Liverpool* liverpool_, VideoCore::BufferCache& buffer_cache_,
+                             u32 sparse_page_shift)
+    : buffer_cache{buffer_cache_}, instance{instance_}, scheduler{scheduler_},
+      liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
@@ -340,6 +348,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supported_spirv = SpirvVersion1_6,
         .subgroup_size = instance.SubgroupSize(),
         .sparse_page_shift = sparse_page_shift,
+        .max_sampled_image_descriptors = instance.MaxSampledImageDescriptors(),
         .support_int8 = instance.IsShaderInt8Supported(),
         .support_int16 = instance.IsShaderInt16Supported(),
         .support_int64 = instance.IsShaderInt64Supported(),
@@ -379,6 +388,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supports_amd_shader_explicit_vertex_parameter =
             instance_.IsAmdShaderExplicitVertexParameterSupported(),
         .supports_fragment_shader_barycentric = instance_.IsFragmentShaderBarycentricSupported(),
+        .supports_sampled_image_array_non_uniform_indexing =
+            instance_.IsSampledImageArrayNonUniformIndexingSupported(),
         .supports_shader_subgroup_clock = instance_.IsShaderSubgroupClockSupported(),
         .needs_manual_interpolation = instance.IsFragmentShaderBarycentricSupported() &&
                                       instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
@@ -410,7 +421,17 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (is_new) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+        if (std::getenv("SHADPS4_DBG_SHADER_ID")) {
+            std::string stages;
+            for (auto stage = 0; stage < MaxShaderStages; ++stage) {
+                if (infos[stage]) {
+                    stages += fmt::format(" {}={:#x}", infos[stage]->hw_stage, infos[stage]->pgm_hash);
+                }
+            }
+            LOG_WARNING(Render_Vulkan, "DBG pipeline {:#x}:{}", pipeline_hash, stages);
+        }
 
+        DebugCapturePipeline(false);
         GraphicsPipeline::SerializationSupport sdata{};
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
@@ -440,6 +461,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
 
+        DebugCapturePipeline(true);
         ComputePipeline::SerializationSupport sdata{};
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *infos[0],
@@ -681,6 +703,110 @@ bool PipelineCache::RefreshComputeKey() {
     return true;
 }
 
+void PipelineCache::InitializeDescriptorReader(Shader::Info& info) {
+    info.read_descriptor_memory = [this](VAddr address, void* destination, u64 size) {
+        auto* memory = Core::Memory::Instance();
+        if (!memory->IsValidGpuMapping(address, size)) {
+            return false;
+        }
+        if (buffer_cache.IsRegionGpuModified(address, size)) {
+            DbgProf::Scope prof_read{DbgProf::ReadDescriptor};
+            buffer_cache.ReadMemory(address, size, false, false, true);
+        }
+        memory->CopySparseMemory(address, static_cast<u8*>(destination), size);
+        return true;
+    };
+    info.acquire_packed_table = [this](VAddr address, u64 size, u32 stride_dw, u32 offset_dw,
+                                       u32 count) {
+        return AcquirePackedTable(address, size, stride_dw, offset_dw, count);
+    };
+}
+
+void PipelineCache::DebugCapturePipeline(bool is_compute) {
+    static const char* const dump_dir = std::getenv("SHADPS4_RT_DUMP_DIR");
+    if (!dump_dir || !*dump_dir) {
+        return;
+    }
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path{dump_dir} / "last_pipeline";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    std::ofstream summary{dir / "summary.txt"};
+    const auto write_stage = [&](const Shader::Info* info, vk::ShaderModule module) {
+        if (!info) {
+            return;
+        }
+        summary << fmt::format("stage={} hash={:#x}\n", info->hw_stage, info->pgm_hash);
+        const auto it = dbg_spv.find(reinterpret_cast<u64>(static_cast<VkShaderModule>(module)));
+        if (it != dbg_spv.end()) {
+            std::ofstream out{dir / fmt::format("{}_{:#x}.spv", info->hw_stage, info->pgm_hash),
+                              std::ios::binary};
+            out.write(reinterpret_cast<const char*>(it->second.data()),
+                      static_cast<std::streamsize>(it->second.size() * sizeof(u32)));
+        }
+    };
+    if (is_compute) {
+        summary << "kind=compute\n";
+        write_stage(infos[0], modules[0]);
+    } else {
+        summary << fmt::format(
+            "kind=graphics prim_type={} num_color_attachments={} mrt_mask={:#x} num_samples={} "
+            "patch_control_points={}\n",
+            static_cast<u32>(graphics_key.prim_type), graphics_key.num_color_attachments,
+            graphics_key.mrt_mask, graphics_key.num_samples, graphics_key.patch_control_points);
+        for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+            write_stage(infos[stage], modules[stage]);
+        }
+    }
+    summary.flush();
+}
+
+Shader::Info::PackedTableRef PipelineCache::AcquirePackedTable(VAddr address, u64 size,
+                                                               u32 stride_dw, u32 offset_dw,
+                                                               u32 count) {
+    auto& table = packed_tables[std::make_tuple(address, size, stride_dw, offset_dw, count)];
+    if (table.refreshed_frame == frame_counter && !table.packed.empty()) {
+        return {table.packed.data(), table.generation, table.extent};
+    }
+    table.refreshed_frame = frame_counter;
+    auto* memory = Core::Memory::Instance();
+    const u64 record_size = u64{stride_dw} * 4;
+    const u64 offset_bytes = u64{offset_dw} * 4;
+    std::vector<u32> packed(u64{count} * 8 + 8, 0u);
+    if (memory->IsValidGpuMapping(address, size)) {
+        if (buffer_cache.IsRegionGpuModified(address, size)) {
+            DbgProf::Scope prof_read{DbgProf::ReadPacked};
+            buffer_cache.ReadMemory(address, size, false, false, true);
+        }
+        table.scratch.resize((size + 3) / 4);
+        auto* bytes = reinterpret_cast<u8*>(table.scratch.data());
+        memory->CopySparseMemory(address, bytes, size);
+        for (u64 i = 0; i < count && (i + 1) * record_size <= size; ++i) {
+            std::memcpy(packed.data() + i * 8, bytes + i * record_size + offset_bytes,
+                        8 * sizeof(u32));
+        }
+    }
+    if (table.packed.empty() || packed != table.packed) {
+        table.packed = std::move(packed);
+        ++table.generation;
+        u32 extent = 0;
+        for (u32 i = count; i > 0; --i) {
+            const u32* slot = table.packed.data() + u64{i - 1} * 8;
+            bool any = false;
+            for (u32 k = 0; k < 8; ++k) {
+                any |= slot[k] != 0;
+            }
+            if (any) {
+                extent = i;
+                break;
+            }
+        }
+        table.extent = extent;
+    }
+    return {table.packed.data(), table.generation, table.extent};
+}
+
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding) {
@@ -688,11 +814,13 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
+    InitializeDescriptorReader(info);
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
+    static const bool dbg_capture = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
 
     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
@@ -703,6 +831,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         module = CompileSPV(spv, instance.GetDevice());
     }
 
+    if (dbg_capture) {
+        dbg_spv[reinterpret_cast<u64>(static_cast<VkShaderModule>(module))] = spv;
+    }
     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
@@ -739,6 +870,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     auto& info = program->info;
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
+    InitializeDescriptorReader(info);
     info.RefreshFlatBuf();
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
 
@@ -751,6 +883,24 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        if (std::getenv("SHADPS4_RT_DUMP_DIR")) {
+            const auto signature = [](const Shader::Info& i) {
+                std::string text = fmt::format("buffers={} images=[", i.buffers.size());
+                for (const auto& image : i.images) {
+                    text += fmt::format(" {}/{}/{}", image.NumBindings(i), image.descriptor_count,
+                                        image.descriptor_expected_type);
+                }
+                return text + fmt::format(" ] samplers={}", i.samplers.size());
+            };
+            const auto program_signature = signature(info);
+            const auto permutation_signature = signature(new_info);
+            if (program_signature != permutation_signature) {
+                LOG_WARNING(Render_Vulkan,
+                            "DBG permutation resource mismatch: shader={:#x} perm={} "
+                            "program_info: {} permutation_info: {}",
+                            params.hash, perm_idx, program_signature, permutation_signature);
+            }
+        }
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         program->AddPermut(module, std::move(spec));

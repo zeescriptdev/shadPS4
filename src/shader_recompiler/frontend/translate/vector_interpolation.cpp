@@ -117,7 +117,14 @@ void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
         SetDst(inst.dst[0], result);
     } else {
         interp.primary = Qualifier::Flat;
-        SetDst(inst.dst[0], ir.GetAttribute(attrib, inst.control.vintrp.chan));
+        IR::F32 result = ir.GetAttribute(attrib, inst.control.vintrp.chan);
+        if (src_select != 2) {
+            info.fs_manual_interp_mask |= 1u << attr_index;
+            if (!attr.IsPassthrough()) {
+                result = ir.Imm32(0.0f);
+            }
+        }
+        SetDst(inst.dst[0], result);
     }
 }
 

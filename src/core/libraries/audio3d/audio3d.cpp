@@ -8,6 +8,7 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/thread.h"
 #include "core/libraries/audio/audioout.h"
 #include "core/libraries/audio/audioout_error.h"
 #include "core/libraries/audio3d/audio3d.h"
@@ -78,6 +79,71 @@ static s32 DrainAssociatedPorts(Port& port) {
         if (ret < 0) {
             return ret;
         }
+    }
+}
+
+static bool HasOutputWork(Port& port) {
+    return !port.mixed_queue.empty() ||
+           std::any_of(port.audioout_ports.begin(), port.audioout_ports.end(),
+                       [](const AssociatedAudioOutPort& p) { return !p.pending.empty(); });
+}
+
+static void OutputWorkerLoop(Port& port) {
+    Common::SetCurrentThreadName("shadPS4:Audio3dOutput");
+    while (true) {
+        {
+            std::unique_lock lock{port.mutex};
+            port.work_cv.wait(lock, [&] { return port.worker_stop || HasOutputWork(port); });
+            if (port.worker_stop) {
+                return;
+            }
+            port.output_busy = true;
+        }
+
+        if (const s32 ret = DrainAssociatedPorts(port); ret < 0) {
+            LOG_ERROR(Lib_Audio3d, "failed to output associated port buffer: {:#x}", ret);
+        }
+
+        AudioData frame{};
+        bool have_frame = false;
+        s32 handle = -1;
+        {
+            std::scoped_lock lock{port.mutex};
+            handle = port.audio_out_handle;
+            if (!port.mixed_queue.empty()) {
+                frame = port.mixed_queue.front();
+                port.mixed_queue.pop_front();
+                have_frame = true;
+            }
+        }
+        if (have_frame) {
+            port.space_cv.notify_all();
+            const s32 ret = AudioOut::sceAudioOutOutput(handle, frame.sample_buffer);
+            std::free(frame.sample_buffer);
+            if (ret < 0) {
+                LOG_ERROR(Lib_Audio3d, "failed to output mixed frame: {:#x}", ret);
+            }
+        }
+
+        {
+            std::scoped_lock lock{port.mutex};
+            port.output_busy = false;
+        }
+        port.space_cv.notify_all();
+    }
+}
+
+static void StopOutputWorker(Port& port) {
+    std::jthread worker;
+    {
+        std::scoped_lock lock{port.mutex};
+        port.worker_stop = true;
+        worker = std::move(port.worker);
+    }
+    port.work_cv.notify_all();
+    port.space_cv.notify_all();
+    if (worker.joinable()) {
+        worker.join();
     }
 }
 
@@ -169,6 +235,7 @@ s32 PS4_SYSV_ABI sceAudio3dAudioOutOutput(const s32 handle, void* ptr) {
 
                 const u8* src = static_cast<const u8*>(ptr);
                 aout.pending.emplace_back(src, src + aout.buffer_bytes);
+                port.work_cv.notify_all();
 
                 // Mirror sceAudioOutOutput's return of samples sent.
                 return static_cast<s32>(aout.samples_per_buffer);
@@ -741,6 +808,8 @@ s32 PS4_SYSV_ABI sceAudio3dPortAdvance(const OrbisAudio3dPortId port_id) {
         return ORBIS_AUDIO3D_ERROR_NOT_SUPPORTED;
     }
 
+    std::scoped_lock lock{port.mutex};
+
     if (port.mixed_queue.size() >= port.parameters.queue_depth) {
         LOG_WARNING(Lib_Audio3d, "mixed queue full (depth={}), dropping advance",
                     port.parameters.queue_depth);
@@ -758,6 +827,7 @@ s32 PS4_SYSV_ABI sceAudio3dPortClose(const OrbisAudio3dPortId port_id) {
     }
 
     auto& port = state->ports[port_id];
+    StopOutputWorker(port);
     {
         std::scoped_lock lock{port.mutex};
 
@@ -823,10 +893,13 @@ s32 PS4_SYSV_ABI sceAudio3dPortFlush(const OrbisAudio3dPortId port_id) {
     }
 
     auto& port = state->ports[port_id];
-    std::scoped_lock lock{port.mutex};
+    std::unique_lock lock{port.mutex};
 
     if (!port.audioout_ports.empty()) {
-        if (const s32 ret = DrainAssociatedPorts(port); ret < 0) {
+        if (port.worker.joinable()) {
+            port.work_cv.notify_all();
+            port.space_cv.wait(lock, [&] { return !HasOutputWork(port) && !port.output_busy; });
+        } else if (const s32 ret = DrainAssociatedPorts(port); ret < 0) {
             return ret;
         }
         for (const auto& aout : port.audioout_ports) {
@@ -848,6 +921,12 @@ s32 PS4_SYSV_ABI sceAudio3dPortFlush(const OrbisAudio3dPortId port_id) {
                 return ret;
             }
         }
+    }
+
+    if (port.worker.joinable()) {
+        port.work_cv.notify_all();
+        port.space_cv.wait(lock, [&] { return !HasOutputWork(port) && !port.output_busy; });
+        return ORBIS_OK;
     }
 
     if (port.mixed_queue.empty()) {
@@ -1131,10 +1210,6 @@ s32 PS4_SYSV_ABI sceAudio3dPortPush(const OrbisAudio3dPortId port_id,
 
     const u32 depth = port.parameters.queue_depth;
 
-    if (const s32 ret = DrainAssociatedPorts(port); ret < 0) {
-        return ret;
-    }
-
     if (port.audio_out_handle < 0) {
         AudioOut::OrbisAudioOutParamExtendedInformation ext_info{};
         ext_info.data_format.Assign(AUDIO3D_OUTPUT_FORMAT);
@@ -1147,65 +1222,24 @@ s32 PS4_SYSV_ABI sceAudio3dPortPush(const OrbisAudio3dPortId port_id,
             return port.audio_out_handle;
     }
 
-    auto submit_one_frame = [&](bool& submitted) -> s32 {
-        AudioData frame;
-        {
-            std::scoped_lock lock{port.mutex};
+    std::unique_lock lock{port.mutex};
 
-            if (port.mixed_queue.empty()) {
-                submitted = false;
-                return ORBIS_OK;
-            }
-
-            frame = port.mixed_queue.front();
-            port.mixed_queue.pop_front();
-        }
-
-        const s32 ret = AudioOut::sceAudioOutOutput(port.audio_out_handle, frame.sample_buffer);
-
-        std::free(frame.sample_buffer);
-
-        if (ret < 0)
-            return ret;
-
-        submitted = true;
-        return ORBIS_OK;
-    };
-
-    {
-        std::scoped_lock lock{port.mutex};
-        if (port.mixed_queue.size() < depth) {
-            return ORBIS_OK;
-        }
+    if (!port.worker.joinable()) {
+        port.worker_stop = false;
+        port.worker = std::jthread([&port] { OutputWorkerLoop(port); });
     }
 
-    bool submitted = false;
-    s32 ret = submit_one_frame(submitted);
-    if (ret < 0)
-        return ret;
+    port.work_cv.notify_all();
 
-    if (!submitted)
+    if (port.mixed_queue.size() < depth) {
         return ORBIS_OK;
+    }
 
     if (blocking == OrbisAudio3dBlocking::ORBIS_AUDIO3D_BLOCKING_ASYNC) {
         return ORBIS_OK;
     }
 
-    while (true) {
-        {
-            std::scoped_lock lock{port.mutex};
-            if (port.mixed_queue.size() < depth)
-                break;
-        }
-
-        bool drained = false;
-        ret = submit_one_frame(drained);
-        if (ret < 0)
-            return ret;
-
-        if (!drained)
-            break;
-    }
+    port.space_cv.wait(lock, [&] { return port.worker_stop || port.mixed_queue.size() < depth; });
 
     return ORBIS_OK;
 }

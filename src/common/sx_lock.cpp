@@ -113,7 +113,7 @@ void SxLock::xlock_hard(u64 tid) {
          * lock and the exclusive waiters flag is set, we have
          * to sleep.
          */
-        raw_atomic.wait(x);
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
 }
 
@@ -198,7 +198,7 @@ void SxLock::slock_hard() {
          * Since we have been unable to acquire the shared lock,
          * we have to sleep.
          */
-        raw_atomic.wait(x);
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
 }
 

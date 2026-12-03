@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/dbg_prof.h"
 #include <numeric>
 
 #include "common/alignment.h"
@@ -287,6 +288,7 @@ bool StreamBuffer::WaitPendingOperations(u64 requested_upper_bound, bool allow_w
         if (!scheduler.IsFree(watch.tick) && !allow_wait) {
             return false;
         }
+        DbgProf::Scope prof_stream_wait{DbgProf::StreamWait};
         scheduler.Wait(watch.tick);
         wait_bound = watch.upper_bound;
         ++wait_cursor;

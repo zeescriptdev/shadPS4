@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/dbg_prof.h"
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <string>
 #include <xxhash.h>
 
 #include "common/assert.h"
@@ -21,6 +26,8 @@
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
+
+#include <vulkan/vulkan_format_traits.hpp>
 
 namespace VideoCore {
 
@@ -103,8 +110,113 @@ void TextureCache::ProcessDownloadImages() {
         DownloadImageMemory(image_id);
     }
     download_images.clear();
+    DbgProf::Scope prof_fin{DbgProf::FinishDownloadImages};
     scheduler.Finish();
     scheduler.PopPendingOperations();
+}
+
+std::string TextureCache::DebugDumpRenderTargets() {
+    static const char* const dump_dir = std::getenv("SHADPS4_RT_DUMP_DIR");
+    if (!dump_dir || !*dump_dir) {
+        return {};
+    }
+    namespace fs = std::filesystem;
+    static u32 dump_counter = 0;
+    const fs::path trigger = fs::path{dump_dir} / "trigger";
+    std::error_code ec;
+    if (!fs::exists(trigger, ec)) {
+        return {};
+    }
+    fs::remove(trigger, ec);
+    const fs::path out_dir = fs::path{dump_dir} / fmt::format("dump_{}", dump_counter++);
+    fs::create_directories(out_dir, ec);
+    std::ofstream index{out_dir / "index.tsv"};
+    index << "idx\tslot\taddr\tguest_size\twidth\theight\tdepth\tlayers\tmips\tnum_bits\tvk_format"
+             "\ttile_mode\ttype\trt\tdepth_target\tstorage\ttexture\tvo_surface\tbound\tis_target"
+             "\tgpu_modified\tlast_tick\tcur_tick\tbytes\treason\n";
+    const u64 cur_tick = scheduler.CurrentTick();
+    u32 written = 0;
+    for (u32 slot = 0; slot < (1u << 18) && written < 600; ++slot) {
+        const ImageId id{slot};
+        if (!slot_images.IsAllocated(id)) {
+            continue;
+        }
+        Image& image = slot_images[id];
+        const bool wanted = image.usage.render_target || image.usage.depth_target ||
+                            image.usage.storage || image.usage.vo_surface;
+        if (!wanted || !image.backing) {
+            continue;
+        }
+        const u32 idx = written++;
+        const auto& info = image.info;
+        std::string reason;
+        u64 bytes = 0;
+        const u32 w = info.size.width;
+        const u32 h = info.size.height;
+        const u32 d = info.props.is_volume ? info.size.depth : 1u;
+        const bool is_depth_fmt = !!(image.aspect_mask & vk::ImageAspectFlagBits::eDepth);
+        u64 elem = 0;
+        if (is_depth_fmt) {
+            switch (info.pixel_format) {
+            case vk::Format::eD16Unorm:
+            case vk::Format::eD16UnormS8Uint:
+                elem = 2;
+                break;
+            default:
+                elem = 4;
+                break;
+            }
+        } else {
+            elem = vk::blockSize(info.pixel_format);
+        }
+        if (info.num_samples > 1) {
+            reason = "multisampled";
+        } else if (w > 8192 || h > 8192 || w == 0 || h == 0) {
+            reason = "too_large";
+        } else if (info.props.is_block) {
+            reason = "block_format";
+        } else if (image.backing->image.image_ci.format != info.pixel_format) {
+            reason = "backing_format_mismatch";
+        }
+        if (reason.empty()) {
+            const u64 size = u64{w} * h * d * elem;
+            const auto staging = runtime.GetStagingPool().Request(size, MemoryType::HostCached, 16);
+            const vk::BufferImageCopy copy{
+                .bufferOffset = staging.offset,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource{
+                    .aspectMask = image.aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {w, h, d},
+            };
+            runtime.DownloadImage(&image, staging.buffer, std::span{&copy, 1});
+            DbgProf::Scope prof_fin{DbgProf::FinishTexA};
+            scheduler.Finish();
+            staging.Invalidate();
+            std::ofstream raw{out_dir / fmt::format("{}.raw", idx), std::ios::binary};
+            raw.write(reinterpret_cast<const char*>(staging.mapped), static_cast<std::streamsize>(size));
+            bytes = size;
+        }
+        index << idx << '\t' << slot << "\t0x" << std::hex << info.guest_address << std::dec << '\t'
+              << info.guest_size << '\t' << w << '\t' << h << '\t' << d << '\t'
+              << info.resources.layers << '\t' << info.resources.levels << '\t' << info.num_bits
+              << '\t' << vk::to_string(info.pixel_format) << '\t' << static_cast<u32>(info.tile_mode)
+              << '\t' << static_cast<u32>(info.type) << '\t' << image.usage.render_target << '\t'
+              << image.usage.depth_target << '\t' << image.usage.storage << '\t'
+              << image.usage.texture << '\t' << image.usage.vo_surface << '\t'
+              << image.binding.is_bound << '\t' << image.binding.is_target << '\t'
+              << (True(image.flags & ImageFlagBits::GpuModified) ? 1 : 0) << '\t'
+              << image.tick_accessed_last << '\t' << cur_tick << '\t' << bytes << '\t' << reason
+              << '\n';
+    }
+    index.flush();
+    LOG_WARNING(Render_Vulkan, "RT dump {} written: {} images", dump_counter - 1, written);
+    return out_dir.string();
 }
 
 void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags flags) {
@@ -169,6 +281,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
     if (is_priority) {
         scheduler.DeferPriorityOperation(std::move(write_data));
     } else if (is_sync) {
+        DbgProf::Scope prof_fin{DbgProf::FinishTexB};
         scheduler.Finish();
         write_data();
     } else {
@@ -194,6 +307,10 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     ForEachImageInRegion(pages_start, pages_end - pages_start,
                          [&](ImageId image_id, Image&) { image_ids.push_back(image_id); });
 
+    if (!image_ids.empty()) {
+        ++epoch;
+        ++epoch_sources[2];
+    }
     for (const auto image_id : image_ids) {
         Image& image = slot_images[image_id];
         std::scoped_lock lk{image.mutex};
@@ -236,6 +353,15 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
                 return;
             }
             // Ensure image is reuploaded when accessed again.
+            if (False(image.flags & ImageFlagBits::GpuDirty)) {
+                if (gpu_dirty_log.size() >= (1u << 16)) {
+                    gpu_dirty_base += gpu_dirty_log.size();
+                    gpu_dirty_log.clear();
+                    ++epoch;
+                }
+                gpu_dirty_log.push_back(image_id);
+                ++epoch_sources[3];
+            }
             image.flags |= ImageFlagBits::GpuDirty;
             next_end = std::max<VAddr>(next_end, next + image.info.guest_size);
         });
@@ -243,13 +369,40 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     }
 }
 
+void TextureCache::BumpBucketEpochs(VAddr addr, size_t size) {
+    const u64 first_bucket = addr >> 24;
+    const u64 last_bucket = (addr + std::max<size_t>(size, 1) - 1) >> 24;
+    for (u64 bucket = first_bucket; bucket <= last_bucket && bucket < first_bucket + 64; ++bucket) {
+        ++bucket_epochs[bucket & 63];
+    }
+}
+
 void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
-    ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
+    const u64 first_bucket = addr >> 24;
+    const u64 last_bucket = (addr + std::max<size_t>(size, 1) - 1) >> 24;
+    u64 signature = 0;
+    for (u64 bucket = first_bucket; bucket <= last_bucket && bucket < first_bucket + 64; ++bucket) {
+        signature += bucket_epochs[bucket & 63];
+    }
+    auto& scan = gpu_dirty_scans[std::pair<VAddr, size_t>{addr, size}];
+    const auto hash_image = [&](Image& image) {
         if (image.gpu_hash == 0) {
             // Read backing pages directly, without faulting through the guest readback path.
             image.gpu_hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
         }
+    };
+    if (scan.signature == signature) {
+        for (const ImageId image_id : scan.images) {
+            hash_image(slot_images[image_id]);
+        }
+        return;
+    }
+    scan.images.clear();
+    ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
+        scan.images.push_back(image_id);
+        hash_image(image);
     });
+    scan.signature = signature;
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
@@ -949,6 +1102,9 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
 }
 
 void TextureCache::RegisterImage(ImageId image_id) {
+    ++epoch;
+    ++epoch_sources[0];
+    BumpBucketEpochs(slot_images[image_id].info.guest_address, slot_images[image_id].info.guest_size);
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
@@ -968,6 +1124,9 @@ void TextureCache::RegisterImage(ImageId image_id) {
 }
 
 void TextureCache::UnregisterImage(ImageId image_id) {
+    ++epoch;
+    ++epoch_sources[1];
+    BumpBucketEpochs(slot_images[image_id].info.guest_address, slot_images[image_id].info.guest_size);
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");

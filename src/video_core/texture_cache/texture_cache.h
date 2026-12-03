@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -124,6 +125,30 @@ public:
     /// Invalidates any image in the logical page range.
     void InvalidateMemory(VAddr addr, size_t size);
 
+    void TouchImageId(ImageId image_id) {
+        TouchImage(slot_images[image_id]);
+    }
+
+    [[nodiscard]] u64 EpochSource(u32 index) {
+        return epoch_sources[index].exchange(0);
+    }
+
+    [[nodiscard]] u64 GpuDirtyPosition() const noexcept {
+        return gpu_dirty_base + gpu_dirty_log.size();
+    }
+
+    [[nodiscard]] u64 GpuDirtyBase() const noexcept {
+        return gpu_dirty_base;
+    }
+
+    [[nodiscard]] ImageId GpuDirtyAt(u64 position) const {
+        return gpu_dirty_log[position - gpu_dirty_base];
+    }
+
+    [[nodiscard]] u64 Epoch() const noexcept {
+        return epoch.load(std::memory_order_relaxed);
+    }
+
     /// Marks an image as dirty if it exists at the provided address.
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
 
@@ -135,6 +160,8 @@ public:
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
+
+    std::string DebugDumpRenderTargets();
 
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
@@ -362,6 +389,7 @@ private:
 
     /// Register image in the page table
     void RegisterImage(ImageId image);
+    void BumpBucketEpochs(VAddr addr, size_t size);
 
     /// Unregister image from the page table
     void UnregisterImage(ImageId image);
@@ -425,6 +453,17 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    std::atomic<u64> epoch{0};
+    u64 registration_epoch{0};
+    struct GpuDirtyScan {
+        u64 signature{~0ull};
+        boost::container::small_vector<ImageId, 4> images;
+    };
+    absl::flat_hash_map<std::pair<VAddr, size_t>, GpuDirtyScan> gpu_dirty_scans;
+    std::array<std::atomic<u64>, 4> epoch_sources{};
+    std::array<u64, 64> bucket_epochs{};
+    std::vector<ImageId> gpu_dirty_log;
+    u64 gpu_dirty_base{0};
     Common::LRUCache<Image> image_lru_cache;
     Common::LRUCache<Sampler> sampler_lru_cache;
     const bool readback_linear_images;

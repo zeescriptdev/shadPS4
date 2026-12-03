@@ -110,7 +110,89 @@ DescriptorHeap::DescriptorHeap(const Instance& instance, Semaphore* work_semapho
     CreateDescriptorPool();
 }
 
+vk::DescriptorSetLayout DescriptorHeap::GetTableLayout(u32 count) {
+    auto it = table_layouts.find(count);
+    if (it != table_layouts.end()) {
+        return *it->second;
+    }
+    const std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {{
+        {
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .descriptorCount = count,
+            .stageFlags = vk::ShaderStageFlagBits::eAll,
+        },
+        {
+            .binding = 1,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eAll,
+        },
+    }};
+    const vk::DescriptorSetLayoutCreateInfo layout_ci = {
+        .bindingCount = static_cast<u32>(bindings.size()),
+        .pBindings = bindings.data(),
+    };
+    auto [result, layout] = device.createDescriptorSetLayoutUnique(layout_ci);
+    ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create table descriptor set layout: {}",
+               vk::to_string(result));
+    return *table_layouts.emplace(count, std::move(layout)).first->second;
+}
+
+vk::DescriptorSet DescriptorHeap::AllocateTableSet(u32 count) {
+    const vk::DescriptorSetLayout layout = GetTableLayout(count);
+    auto& pools = table_pools[count].pools;
+    const auto try_pool = [&](vk::DescriptorPool pool, vk::DescriptorSet& set) {
+        const vk::DescriptorSetAllocateInfo alloc_info = {
+            .descriptorPool = pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &layout,
+        };
+        if (device.allocateDescriptorSets(&alloc_info, &set) == vk::Result::eSuccess) {
+            table_set_pool[std::bit_cast<u64>(set)] = pool;
+            return true;
+        }
+        return false;
+    };
+    vk::DescriptorSet set{};
+    for (auto it = pools.rbegin(); it != pools.rend(); ++it) {
+        if (try_pool(*it, set)) {
+            return set;
+        }
+    }
+    const std::array<vk::DescriptorPoolSize, 2> pool_sizes = {{
+        {.type = vk::DescriptorType::eSampledImage, .descriptorCount = count * 8},
+        {.type = vk::DescriptorType::eStorageBuffer, .descriptorCount = 8},
+    }};
+    const vk::DescriptorPoolCreateInfo pool_ci = {
+        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 8,
+        .poolSizeCount = static_cast<u32>(pool_sizes.size()),
+        .pPoolSizes = pool_sizes.data(),
+    };
+    auto [pool_result, pool] = device.createDescriptorPool(pool_ci);
+    ASSERT_MSG(pool_result == vk::Result::eSuccess, "Failed to create table pool: {}",
+               vk::to_string(pool_result));
+    pools.push_back(pool);
+    ASSERT_MSG(try_pool(pool, set), "Failed to allocate table descriptor set");
+    return set;
+}
+
+void DescriptorHeap::FreeTableSet(u32 count, vk::DescriptorSet set) {
+    const auto it = table_set_pool.find(std::bit_cast<u64>(set));
+    if (it == table_set_pool.end()) {
+        return;
+    }
+    device.freeDescriptorSets(it->second, set);
+    table_set_pool.erase(it);
+}
+
 DescriptorHeap::~DescriptorHeap() {
+    for (auto& [count, pools] : table_pools) {
+        for (const auto pool : pools.pools) {
+            device.destroyDescriptorPool(pool);
+        }
+    }
     device.destroyDescriptorPool(curr_pool);
     for (const auto [pool, tick] : pending_pools) {
         work_semaphore->Wait(tick);

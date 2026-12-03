@@ -58,7 +58,8 @@ public:
     }
 
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
-    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
+    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
+                       std::span<const vk::DescriptorSet> table_sets) const;
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;
@@ -71,6 +72,7 @@ protected:
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
+    std::vector<u32> table_counts;
     bool uses_push_descriptors{};
     bool is_compute;
 };
