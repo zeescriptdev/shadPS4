@@ -60,6 +60,12 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 - Ranked candidates (gains are estimates): 1. residency/submit-lock stall; 2. incremental or lazy GPU-dirty hash; 3. per-draw bind and dispatch batching.
 - Left stick dead in "Pro Controller" mode (user reports 11:37, 11:43; buttons work): measured with `build-gfx15` and `SHADPS4_DBG_PAD=1`. (1) Default launcher settings (Switch driver off, macOS controller backend): user session `logs/sessions/20261204-114219-build-gfx15` has 10 button events and 0 `axis-event` lines for any axis, although the SDL mapping has `leftx:a0,lefty:a1~,rightx:a2,righty:a3~`: SDL emits no stick events, so the loss is before our code. (2) `SDL_JOYSTICK_MFI=0` (IOKit backend, `logs/agent-runs/*padiokit15`): about 11000 phantom button events in 45 s with nobody pressing: unusable. (3) `SDL_JOYSTICK_HIDAPI_SWITCH=1 SDL_JOYSTICK_MFI=0` (`*padhid15`): 14 device lines with zero GUID and slot -1 in 44 s, pad never usable. Conclusion: no software setting tried makes the sticks work in this mode; the pad has to be in Xbox 360 mode (worked 2026-12-03 afternoon). Why the pad stays in Pro mode: still not known. Not tested: right stick in case (1) (the user may not have moved it).
 
+## Per-frame cost counters, build-gfx15 real gameplay (2026-12-04 11:46, `logs/agent-runs/20261204-114641-hashcount15`, `SHADPS4_DBG_FPS=2` prints "DBG prof" lines; medians over 54 gameplay seconds at 31 flips/s)
+- Draw 22.4 ms/frame (1228 draws); inside it BindResources 11.9 ms, BindBuffers 9.25 ms, ObtainBig 5.31 ms for 13295 calls/frame, DrawCall (driver) 8.36 ms, GetPipeline 1.99 ms, PrepareTextures 1.88 ms. Dispatch 6.86 ms (315/frame). MarkGpuDirty 3.44 ms (387 calls), of which HashImg 3.40 ms for 5.9 images/frame.
+- Hash skip attempt (11:42): no change made. The hash is already once per image per refresh cycle (`gpu_hash` reset only in `RefreshImage`, `texture_cache.cpp:1062`); skipping when Dirty/GpuModified is not exact because several paths clear `Dirty` without resetting `gpu_hash`. Open question: why about 6 images are refreshed and re-hashed every frame.
+- `HashKB` and `DlBytesKB` counters never print (calls not incremented).
+- In progress 11:52: Sonnet agent on the buffer-binding cost (`ObtainBuffer` 13295 calls/frame) → `build-gfx16`.
+
 ## Next steps
 1. Profile `build-gfx14` in real gameplay (`sample`, GPU thread) and pick ONE speed change; measure against `logs/scene-20261204/gfx14-walk1`.
 2. Same-scene comparison rows for `build-gfx11` and `build-gfx12` with the new default script.
