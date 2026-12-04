@@ -57,3 +57,8 @@
 - Measured 2026-12-03 23:12 with curl to `/v1/responses`: `cinf/*` gave HTTP 402 "Insufficient wallet balance", then 429 `model_cooldown`; `cx/*` and `codex/*` gave 429 `model_cooldown` (reset about 24 min); `cxa/*` gave 503 "Codex app-server transport is not configured"; `gemini/gemini-3.1-pro` gave 400 not in live catalog.
 - Cause of the empty wallet and cooldown: unknown.
 - Fix: use Claude agents (Haiku mechanical, Sonnet implementation) until a route answers; retest with one "Reply OK" call. Codex CLI overrides that reached OmniRoute: `-m <model> -c model_provider='"omni"' -c model_providers.omni.base_url=... -c model_providers.omni.env_key='"OMNIROUTE_API_KEY"' -c model_providers.omni.wire_api='"responses"' --skip-git-repo-check`.
+
+## Left stick dead, buttons work (pad in "Pro Controller" mode, 2026-12-04)
+- Symptom: buttons work, the left stick does nothing; `SHADPS4_DBG_PAD=1` on `build-gfx15` shows `DBG_PAD button` lines and no `DBG_PAD axis-event` line.
+- Cause: in "Pro Controller" mode (0x057e:0x2009) SDL gets no stick events for this pad through the macOS controller backend. `SDL_JOYSTICK_MFI=0` gives thousands of phantom button events; SDL's Switch driver (`SDL_JOYSTICK_HIDAPI_SWITCH=1`) never opens the pad and re-registers it in a loop (slow game). Why the pad stays in that mode is not known.
+- Fix: get the pad into Xbox 360 mode: unplug, replug without holding a button, wait a minute, `tools/pad-status.sh` must show "Cosmic Byte Ares Wired Controller". No software workaround found.
