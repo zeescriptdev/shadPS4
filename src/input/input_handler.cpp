@@ -3,6 +3,10 @@
 
 #include "input_handler.h"
 
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -230,6 +234,27 @@ std::array<std::pair<int, int>, 4> leftjoystick_deadzone, rightjoystick_deadzone
 std::list<std::pair<InputEvent, bool>> pressed_keys;
 std::list<InputID> toggled_keys;
 static std::vector<BindingConnection> connections;
+
+static bool DbgPadEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SHADPS4_DBG_PAD");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+static bool DbgAxisThrottle(int axis) {
+    static std::array<std::chrono::steady_clock::time_point, 8> last{};
+    if (axis < 0 || axis >= 8) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last[axis] < std::chrono::milliseconds(250)) {
+        return false;
+    }
+    last[axis] = now;
+    return true;
+}
 
 GameControllers ControllerOutput::controllers =
     *Common::Singleton<Input::GameControllers>::Instance();
@@ -674,6 +699,26 @@ InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e) {
             return InputEvent(InputID(InputType::Count, SDL_UNMAPPED, 0));
         }
         gamepad = pad_index + 1;
+        if (DbgPadEnabled() && DbgAxisThrottle(e.gaxis.axis)) {
+            const InputID axis_id{InputType::Axis, (u32)e.gaxis.axis, gamepad};
+            bool found = false;
+            for (const auto& c : connections) {
+                if (c.output == nullptr) {
+                    continue;
+                }
+                for (const auto& k : c.binding.keys) {
+                    if (k == axis_id) {
+                        found = true;
+                        LOG_WARNING(Input, "DBG_PAD axis-bound: axis {} -> {}", e.gaxis.axis,
+                                    c.output->IsAxis() ? static_cast<int>(c.output->axis) : -1);
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                LOG_WARNING(Input, "DBG_PAD axis-unbound: axis {}", e.gaxis.axis);
+            }
+        }
         return InputEvent({InputType::Axis, (u32)e.gaxis.axis, gamepad}, true, e.gaxis.value / 256);
     default:
         return InputEvent();

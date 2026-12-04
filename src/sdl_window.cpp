@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <SDL3/SDL_events.h>
@@ -412,10 +414,29 @@ static bool DebugPadEnabled() {
     return enabled;
 }
 
+static bool DbgAxisThrottle(int axis) {
+    static std::array<std::chrono::steady_clock::time_point, 8> last{};
+    if (axis < 0 || axis >= 8) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last[axis] < std::chrono::milliseconds(250)) {
+        return false;
+    }
+    last[axis] = now;
+    return true;
+}
+
 void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
+    if (DebugPadEnabled() && event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
+        DbgAxisThrottle(event->gaxis.axis)) {
+        LOG_WARNING(Input, "DBG_PAD axis-event: id {} axis {} value {} slot {}", event->gaxis.which,
+                    event->gaxis.axis, event->gaxis.value,
+                    controllers.GetGamepadIndexFromJoystickId(event->gaxis.which));
+    }
     if (DebugPadEnabled() && (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
                               event->type == SDL_EVENT_GAMEPAD_BUTTON_UP)) {
-        LOG_INFO(Input, "DBG_PAD button: id {} button {} down {} slot {}", event->gbutton.which,
+        LOG_WARNING(Input, "DBG_PAD button: id {} button {} down {} slot {}", event->gbutton.which,
                  event->gbutton.button, event->gbutton.down,
                  controllers.GetGamepadIndexFromJoystickId(event->gbutton.which));
     }

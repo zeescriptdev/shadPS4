@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -669,7 +670,29 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     auto& controller = *it->second;
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
-    return ProcessStates(pData, states.data(), ret_num);
+    const int result = ProcessStates(pData, states.data(), ret_num);
+    static const bool dbg_pad = [] {
+        const char* v = std::getenv("SHADPS4_DBG_PAD");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    if (dbg_pad && result > 0) {
+        static std::chrono::steady_clock::time_point last_log{};
+        const int idx = result - 1;
+        const auto& d = pData[idx];
+        const bool active = std::abs(d.leftStick.x - 128) > 20 ||
+                            std::abs(d.leftStick.y - 128) > 20 ||
+                            std::abs(d.rightStick.x - 128) > 20 ||
+                            std::abs(d.rightStick.y - 128) > 20 ||
+                            static_cast<u32>(d.buttons) != 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (active && now - last_log >= std::chrono::milliseconds(500)) {
+            last_log = now;
+            LOG_WARNING(Lib_Pad, "DBG_PAD pad-read: lx {} ly {} rx {} ry {} buttons {:#x}",
+                        d.leftStick.x, d.leftStick.y, d.rightStick.x, d.rightStick.y,
+                        static_cast<u32>(d.buttons));
+        }
+    }
+    return result;
 }
 
 int PS4_SYSV_ABI scePadReadBlasterForTracker() {

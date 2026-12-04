@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,21 @@
 namespace Input {
 
 using Libraries::Pad::OrbisPadButtonDataOffset;
+
+static bool DebugPadEnabled();
+
+static bool DbgAxisThrottle(int axis) {
+    static std::array<std::chrono::steady_clock::time_point, 8> last{};
+    if (axis < 0 || axis >= 8) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last[axis] < std::chrono::milliseconds(250)) {
+        return false;
+    }
+    last[axis] = now;
+    return true;
+}
 
 namespace {
 
@@ -105,6 +121,13 @@ void GameController::Axis(Input::Axis axis, int value, bool smooth) {
     std::lock_guard lock{m_state_mutex};
     const u64 timestamp = Libraries::Kernel::sceKernelGetProcessTime();
     m_state.OnAxis(axis, value, timestamp, smooth);
+    if (DebugPadEnabled() && DbgAxisThrottle(static_cast<int>(axis))) {
+        LOG_WARNING(Input, "DBG_PAD axis-state: slot {} lx {} ly {} rx {} ry {}", user_id,
+                    m_state.axes[static_cast<int>(Axis::LeftX)],
+                    m_state.axes[static_cast<int>(Axis::LeftY)],
+                    m_state.axes[static_cast<int>(Axis::RightX)],
+                    m_state.axes[static_cast<int>(Axis::RightY)]);
+    }
     PushStateLocked(timestamp);
 }
 
@@ -156,6 +179,16 @@ void GameController::SetTouchpadState(int touch_index, bool touch_down, float x,
 void GameController::ConnectController(SDL_Gamepad* pad) {
     std::lock_guard lock{m_state_mutex};
     m_sdl_gamepad = pad;
+    if (pad != nullptr && DebugPadEnabled()) {
+        char* mapping = SDL_GetGamepadMapping(pad);
+        const char* pname = SDL_GetGamepadName(pad);
+        LOG_WARNING(Input, "DBG_PAD mapping: type {} name \"{}\" mapping \"{}\"",
+                    static_cast<int>(SDL_GetGamepadType(pad)), pname ? pname : "(null)",
+                    mapping ? mapping : "(null)");
+        if (mapping != nullptr) {
+            SDL_free(mapping);
+        }
+    }
     if (override_colour) {
         SetLightBarRGB({});
     }
@@ -303,7 +336,7 @@ void GameControllers::TryOpenSDLControllers() {
             if (!still_connected) {
                 if (DebugPadEnabled()) {
                     const char* name = SDL_GetGamepadName(pad);
-                    LOG_INFO(Input, "DBG_PAD disconnect: slot {} id {} name \"{}\"", i, id,
+                    LOG_WARNING(Input, "DBG_PAD disconnect: slot {} id {} name \"{}\"", i, id,
                              name ? name : "(null)");
                 }
                 SDL_CloseGamepad(pad);
@@ -384,7 +417,7 @@ void GameControllers::TryOpenSDLControllers() {
                     break;
                 }
             }
-            LOG_INFO(Input, "DBG_PAD device: id {} name \"{}\" guid {} slot {}", id,
+            LOG_WARNING(Input, "DBG_PAD device: id {} name \"{}\" guid {} slot {}", id,
                      name ? name : "(null)", guid_str, slot);
         }
     }
