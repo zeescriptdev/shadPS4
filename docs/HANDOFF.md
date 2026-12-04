@@ -77,6 +77,9 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 - User 12:47: a save game now exists; loading it skips the promo videos. Menu path to load it by script: not worked out yet (which title-menu entry, how many presses).
 - `tools/wid.swift` lists on-screen windows only; when the game window is on another Space use an all-windows variant (`.optionAll`, pick height > 400).
 
+## Checkpoint 2026-12-04 12:50: build-gfx18 is the user's playable build
+- User: "this build 18 is really good; I'm at least able to play the game". Tags `re4-gfx18` and `playable-20261204-build-gfx18` on emulator commit `d167d4e6`; project tag `playable-20261204-build-gfx18`. Not `stable`: Step 5 checks not done and the blinking is open. Do not replace or rebuild the `build-gfx18` folder; new work goes into new build folders.
+
 ## Next steps
 1. Profile `build-gfx14` in real gameplay (`sample`, GPU thread) and pick ONE speed change; measure against `logs/scene-20261204/gfx14-walk1`.
 2. Same-scene comparison rows for `build-gfx11` and `build-gfx12` with the new default script.
