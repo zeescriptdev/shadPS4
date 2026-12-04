@@ -95,6 +95,7 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 - Nothing is called ready before it is verified by a real run. One change at a time.
 - Local commits only as listed in the plan: one-line message, identity `zeescriptdev`, no `Co-Authored-By`, no attribution footer. No push to GitHub and no upstream PR without a separate go-ahead.
 - User instructions 2026-12-03 23:17: keep going until the game is smooth with good graphics; every build that measures better than the previous best gets a local commit and tag in the emulator, driver (if changed) and project repos plus a `BUILDS.md` row (tag `re4-<build>`; `stable-<date>-<build>` only after Step 5 and a user play). When a build is smooth with good graphics, a Haiku agent runs a short scripted play session through `tools/agent-run.sh`.
+- User 2026-12-04 12:50: away for about an hour; test windows may run without asking during that time; goal on return: the best verified build. Opus was asked about twice and not approved: workers stay Sonnet/Haiku.
 - No comments in code. Never lldb (it wedges Rosetta); use `sample`. Use `/bin/ls` and `/bin/cat` (aliases can hang).
 - A test run that ends "exited" early may have been closed by the user: not a crash.
 
