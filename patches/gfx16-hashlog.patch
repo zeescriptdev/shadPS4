@@ -1,0 +1,238 @@
+From fec4969abd2f0b6daf2e77d3ade557abef67e911 Mon Sep 17 00:00:00 2001
+From: zeescriptdev <zeeshan111100@gmail.com>
+Date: Fri, 4 Dec 2026 11:57:16 +0530
+Subject: [PATCH] SHADPS4_DBG_HASHLOG: per-image log of GPU-dirty hashing and
+ refresh reasons; fix HashKB and DlBytesKB counters
+
+---
+ src/video_core/buffer_cache/buffer_cache.cpp  |  1 +
+ src/video_core/dbg_prof.h                     | 42 +++++++++++
+ .../texture_cache/texture_cache.cpp           | 71 ++++++++++++++++++-
+ src/video_core/texture_cache/texture_cache.h  |  6 +-
+ 4 files changed, 116 insertions(+), 4 deletions(-)
+
+diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
+index b61cba2f..861e6cf4 100644
+--- a/src/video_core/buffer_cache/buffer_cache.cpp
++++ b/src/video_core/buffer_cache/buffer_cache.cpp
+@@ -194,6 +194,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
+     }
+     if (DbgProf::Enabled()) {
+         DbgProf::Count1(DbgProf::DlReal);
++        DbgProf::Count1(DbgProf::DlBytesKB);
+         DbgProf::Get().ns[DbgProf::DlBytesKB].fetch_add(total_size_bytes * 1000 / 1024,
+                                                          std::memory_order_relaxed);
+         static std::atomic<u32> dl_logged{0};
+diff --git a/src/video_core/dbg_prof.h b/src/video_core/dbg_prof.h
+index 3d35d062..5508402f 100644
+--- a/src/video_core/dbg_prof.h
++++ b/src/video_core/dbg_prof.h
+@@ -7,6 +7,9 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdlib>
++#include <map>
++#include <mutex>
++#include <utility>
+ #include "common/types.h"
+ 
+ namespace DbgProf {
+@@ -134,4 +137,43 @@ inline void Count1(Cat cat) {
+     }
+ }
+ 
++namespace HashLog {
++
++struct Entry {
++    u64 size_kb{};
++    u32 w{};
++    u32 h{};
++    u32 fmt{};
++    u32 usage{};
++    u32 flags{};
++    u32 hashes{};
++    u32 refreshes{};
++    u32 maybe_same{};
++    u32 maybe_path{};
++    std::array<u32, 8> flag_combo{};
++    std::array<u32, 4> caller{};
++};
++
++inline bool Enabled() {
++    static const bool enabled = [] {
++        const char* v = std::getenv("SHADPS4_DBG_HASHLOG");
++        return v && std::atoi(v) >= 1;
++    }();
++    return enabled;
++}
++
++struct State {
++    std::mutex mutex;
++    std::map<std::pair<u64, u64>, Entry> entries;
++    u64 total_kb{};
++    u64 last_print{};
++};
++
++inline State& Get() {
++    static State state;
++    return state;
++}
++
++} // namespace HashLog
++
+ } // namespace DbgProf
+diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
+index 17c0c9d1..60b7d4e5 100644
+--- a/src/video_core/texture_cache/texture_cache.cpp
++++ b/src/video_core/texture_cache/texture_cache.cpp
+@@ -385,7 +385,38 @@ void TextureCache::BumpBucketEpochs(VAddr addr, size_t size) {
+     }
+ }
+ 
++void TextureCache::PrintHashLog() {
++    auto& st = DbgProf::HashLog::Get();
++    std::scoped_lock lk{st.mutex};
++    const u64 now = DbgProf::Now();
++    if (st.last_print == 0) {
++        st.last_print = now;
++    }
++    if (now - st.last_print < 1000000000ULL) {
++        return;
++    }
++    st.last_print = now;
++    LOG_WARNING(Render_Vulkan, "DBG hashlog period: images={} total_hashed_kb={}",
++                st.entries.size(), st.total_kb);
++    for (const auto& [key, e] : st.entries) {
++        LOG_WARNING(Render_Vulkan,
++                    "DBG hashlog addr={:#x} kb={} {}x{} fmt={} use={:#x}(tex1,sto2,rt4,dep8,vo10,"
++                    "isdepth20,tiled40) flags={:#x} hashes={} refreshes={} maybe_same={} "
++                    "maybe_path={} flagcombo[1..7]={},{},{},{},{},{},{} caller[other,tex,rt,depth]="
++                    "{},{},{},{}",
++                    key.first, e.size_kb, e.w, e.h, e.fmt, e.usage, e.flags, e.hashes, e.refreshes,
++                    e.maybe_same, e.maybe_path, e.flag_combo[1], e.flag_combo[2], e.flag_combo[3],
++                    e.flag_combo[4], e.flag_combo[5], e.flag_combo[6], e.flag_combo[7],
++                    e.caller[0], e.caller[1], e.caller[2], e.caller[3]);
++    }
++    st.entries.clear();
++    st.total_kb = 0;
++}
++
+ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
++    if (DbgProf::HashLog::Enabled()) {
++        PrintHashLog();
++    }
+     const std::pair<VAddr, size_t> key{addr, size};
+     const auto [it, inserted] = gpu_dirty_scans.try_emplace(key);
+     auto& scan = it->second;
+@@ -401,6 +432,23 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
+         DbgProf::Count1(DbgProf::ScanImgs);
+         if (image.gpu_hash == 0) {
+             DbgProf::Scope prof_hash{DbgProf::HashImg};
++            DbgProf::Count1(DbgProf::HashKB);
++            if (DbgProf::HashLog::Enabled()) {
++                auto& st = DbgProf::HashLog::Get();
++                std::scoped_lock lk{st.mutex};
++                auto& e = st.entries[{image.info.guest_address, image.info.guest_size}];
++                e.size_kb = image.info.guest_size / 1024;
++                e.w = image.info.size.width;
++                e.h = image.info.size.height;
++                e.fmt = static_cast<u32>(image.info.pixel_format);
++                e.usage = image.usage.texture | image.usage.storage << 1 |
++                          image.usage.render_target << 2 | image.usage.depth_target << 3 |
++                          image.usage.vo_surface << 4 | image.info.props.is_depth << 5 |
++                          image.info.props.is_tiled << 6;
++                e.flags = static_cast<u32>(image.flags);
++                e.hashes++;
++                st.total_kb += image.info.guest_size / 1024;
++            }
+             DbgProf::Get().ns[DbgProf::HashKB].fetch_add(image.info.guest_size * 1000 / 1024,
+                                                           std::memory_order_relaxed);
+             image.gpu_hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
+@@ -903,7 +951,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
+             download_images.emplace(image_id);
+         }
+     }
+-    UpdateImage(image_id);
++    UpdateImage(image_id, 1);
+     return image.FindView(desc.view_info);
+ }
+ 
+@@ -940,7 +988,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
+         download_images.emplace(image_id);
+     }
+     image.usage.render_target = 1u;
+-    UpdateImage(image_id);
++    UpdateImage(image_id, 2);
+ 
+     // Register meta data for this color buffer
+     const VAddr cmask_addr = desc.info.meta_info.cmask_addr;
+@@ -978,7 +1026,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
+     Image& image = slot_images[image_id];
+     image.flags |= ImageFlagBits::GpuModified;
+     image.usage.depth_target = 1u;
+-    UpdateImage(image_id);
++    UpdateImage(image_id, 3);
+ 
+     // Register meta data for this depth buffer
+     const VAddr htile_addr = desc.info.meta_info.htile_addr;
+@@ -1053,12 +1101,29 @@ void TextureCache::RefreshImage(Image& image) {
+         const u32 size = s_w * s_h * (image.info.num_bits / 8);
+         const u64 hash = XXH3_64bits(addr, size);
+         if (image.cpu_hash == hash) {
++            if (DbgProf::HashLog::Enabled()) {
++                auto& st = DbgProf::HashLog::Get();
++                std::scoped_lock lk{st.mutex};
++                st.entries[{image.info.guest_address, image.info.guest_size}].maybe_same++;
++            }
+             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
+             return;
+         }
+         image.cpu_hash = hash;
+     }
+ 
++    if (DbgProf::HashLog::Enabled()) {
++        auto& st = DbgProf::HashLog::Get();
++        std::scoped_lock lk{st.mutex};
++        auto& e = st.entries[{image.info.guest_address, image.info.guest_size}];
++        e.refreshes++;
++        e.flag_combo[static_cast<u32>(image.flags) & 7]++;
++        e.caller[refresh_caller & 3]++;
++        if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
++            False(image.flags & ImageFlagBits::CpuDirty)) {
++            e.maybe_path++;
++        }
++    }
+     image.gpu_hash = 0;
+ 
+     const u32 num_layers = image.info.resources.layers;
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index 9234b27b..a72b6e07 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -194,11 +194,13 @@ public:
+     void AssociateStencil(ImageId depth_id, const ImageInfo& depth_info);
+ 
+     /// Updates image contents if it was modified by CPU.
+-    void UpdateImage(ImageId image_id) {
++    void UpdateImage(ImageId image_id, u32 caller = 0) {
+         Image& image = slot_images[image_id];
+         TouchImage(image);
+         TrackImage(image_id);
++        refresh_caller = caller;
+         RefreshImage(image);
++        refresh_caller = 0;
+     }
+ 
+     /// Resolves overlap between existing cache image and pending merged image
+@@ -216,6 +218,8 @@ public:
+ 
+     /// Reuploads image contents.
+     void RefreshImage(Image& image);
++    void PrintHashLog();
++    u32 refresh_caller{};
+ 
+     /// Retrieves the sampler that matches the provided S# descriptor.
+     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
+-- 
+2.54.0 (Apple Git-157)
+
