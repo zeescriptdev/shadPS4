@@ -64,7 +64,9 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 - Draw 22.4 ms/frame (1228 draws); inside it BindResources 11.9 ms, BindBuffers 9.25 ms, ObtainBig 5.31 ms for 13295 calls/frame, DrawCall (driver) 8.36 ms, GetPipeline 1.99 ms, PrepareTextures 1.88 ms. Dispatch 6.86 ms (315/frame). MarkGpuDirty 3.44 ms (387 calls), of which HashImg 3.40 ms for 5.9 images/frame.
 - Hash skip attempt (11:42): no change made. The hash is already once per image per refresh cycle (`gpu_hash` reset only in `RefreshImage`, `texture_cache.cpp:1062`); skipping when Dirty/GpuModified is not exact because several paths clear `Dirty` without resetting `gpu_hash`. Open question: why about 6 images are refreshed and re-hashed every frame.
 - `HashKB` and `DlBytesKB` counters never print (calls not incremented).
-- In progress 11:52: Sonnet agent on the buffer-binding cost (`ObtainBuffer` 13295 calls/frame) → `build-gfx16`.
+- Buffer-binding attempt (11:52): no change made. `ObtainBig` 4.97 ms contains the hash (MarkGpuDirty 3.27 ms); the rest is about 1.7 ms over 13465 calls (about 125 ns per call, SyncMemory 0.67 ms), so at most about 1 ms/frame is memoizable there. BindBuffers 8.34 ms = ObtainBig 4.97 + MappedCalc 0.93 + ObtainOther 0.68 + BufAccessed 0.40 + about 1.2 unattributed. `build-gfx16` does not exist.
+- In progress 12:00: Sonnet agent finds which images are refreshed and re-hashed every frame and why (3.3 ms/frame).
+- Pad: replug at about 11:55 came back in Pro Controller mode; mode combination for this pad not found (manual link 404). Workaround: W/A/S/D is bound to the left stick in `input_config/default.ini`.
 
 ## Next steps
 1. Profile `build-gfx14` in real gameplay (`sample`, GPU thread) and pick ONE speed change; measure against `logs/scene-20261204/gfx14-walk1`.
