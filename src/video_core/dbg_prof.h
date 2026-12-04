@@ -7,6 +7,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <map>
+#include <mutex>
+#include <utility>
 #include "common/types.h"
 
 namespace DbgProf {
@@ -133,5 +136,44 @@ inline void Count1(Cat cat) {
         Get().calls[cat].fetch_add(1, std::memory_order_relaxed);
     }
 }
+
+namespace HashLog {
+
+struct Entry {
+    u64 size_kb{};
+    u32 w{};
+    u32 h{};
+    u32 fmt{};
+    u32 usage{};
+    u32 flags{};
+    u32 hashes{};
+    u32 refreshes{};
+    u32 maybe_same{};
+    u32 maybe_path{};
+    std::array<u32, 8> flag_combo{};
+    std::array<u32, 4> caller{};
+};
+
+inline bool Enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SHADPS4_DBG_HASHLOG");
+        return v && std::atoi(v) >= 1;
+    }();
+    return enabled;
+}
+
+struct State {
+    std::mutex mutex;
+    std::map<std::pair<u64, u64>, Entry> entries;
+    u64 total_kb{};
+    u64 last_print{};
+};
+
+inline State& Get() {
+    static State state;
+    return state;
+}
+
+} // namespace HashLog
 
 } // namespace DbgProf

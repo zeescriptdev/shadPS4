@@ -385,7 +385,38 @@ void TextureCache::BumpBucketEpochs(VAddr addr, size_t size) {
     }
 }
 
+void TextureCache::PrintHashLog() {
+    auto& st = DbgProf::HashLog::Get();
+    std::scoped_lock lk{st.mutex};
+    const u64 now = DbgProf::Now();
+    if (st.last_print == 0) {
+        st.last_print = now;
+    }
+    if (now - st.last_print < 1000000000ULL) {
+        return;
+    }
+    st.last_print = now;
+    LOG_WARNING(Render_Vulkan, "DBG hashlog period: images={} total_hashed_kb={}",
+                st.entries.size(), st.total_kb);
+    for (const auto& [key, e] : st.entries) {
+        LOG_WARNING(Render_Vulkan,
+                    "DBG hashlog addr={:#x} kb={} {}x{} fmt={} use={:#x}(tex1,sto2,rt4,dep8,vo10,"
+                    "isdepth20,tiled40) flags={:#x} hashes={} refreshes={} maybe_same={} "
+                    "maybe_path={} flagcombo[1..7]={},{},{},{},{},{},{} caller[other,tex,rt,depth]="
+                    "{},{},{},{}",
+                    key.first, e.size_kb, e.w, e.h, e.fmt, e.usage, e.flags, e.hashes, e.refreshes,
+                    e.maybe_same, e.maybe_path, e.flag_combo[1], e.flag_combo[2], e.flag_combo[3],
+                    e.flag_combo[4], e.flag_combo[5], e.flag_combo[6], e.flag_combo[7],
+                    e.caller[0], e.caller[1], e.caller[2], e.caller[3]);
+    }
+    st.entries.clear();
+    st.total_kb = 0;
+}
+
 void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
+    if (DbgProf::HashLog::Enabled()) {
+        PrintHashLog();
+    }
     const std::pair<VAddr, size_t> key{addr, size};
     const auto [it, inserted] = gpu_dirty_scans.try_emplace(key);
     auto& scan = it->second;
@@ -401,6 +432,23 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
         DbgProf::Count1(DbgProf::ScanImgs);
         if (image.gpu_hash == 0) {
             DbgProf::Scope prof_hash{DbgProf::HashImg};
+            DbgProf::Count1(DbgProf::HashKB);
+            if (DbgProf::HashLog::Enabled()) {
+                auto& st = DbgProf::HashLog::Get();
+                std::scoped_lock lk{st.mutex};
+                auto& e = st.entries[{image.info.guest_address, image.info.guest_size}];
+                e.size_kb = image.info.guest_size / 1024;
+                e.w = image.info.size.width;
+                e.h = image.info.size.height;
+                e.fmt = static_cast<u32>(image.info.pixel_format);
+                e.usage = image.usage.texture | image.usage.storage << 1 |
+                          image.usage.render_target << 2 | image.usage.depth_target << 3 |
+                          image.usage.vo_surface << 4 | image.info.props.is_depth << 5 |
+                          image.info.props.is_tiled << 6;
+                e.flags = static_cast<u32>(image.flags);
+                e.hashes++;
+                st.total_kb += image.info.guest_size / 1024;
+            }
             DbgProf::Get().ns[DbgProf::HashKB].fetch_add(image.info.guest_size * 1000 / 1024,
                                                           std::memory_order_relaxed);
             image.gpu_hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
@@ -903,7 +951,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
             download_images.emplace(image_id);
         }
     }
-    UpdateImage(image_id);
+    UpdateImage(image_id, 1);
     return image.FindView(desc.view_info);
 }
 
@@ -940,7 +988,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
         download_images.emplace(image_id);
     }
     image.usage.render_target = 1u;
-    UpdateImage(image_id);
+    UpdateImage(image_id, 2);
 
     // Register meta data for this color buffer
     const VAddr cmask_addr = desc.info.meta_info.cmask_addr;
@@ -978,7 +1026,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
-    UpdateImage(image_id);
+    UpdateImage(image_id, 3);
 
     // Register meta data for this depth buffer
     const VAddr htile_addr = desc.info.meta_info.htile_addr;
@@ -1053,12 +1101,29 @@ void TextureCache::RefreshImage(Image& image) {
         const u32 size = s_w * s_h * (image.info.num_bits / 8);
         const u64 hash = XXH3_64bits(addr, size);
         if (image.cpu_hash == hash) {
+            if (DbgProf::HashLog::Enabled()) {
+                auto& st = DbgProf::HashLog::Get();
+                std::scoped_lock lk{st.mutex};
+                st.entries[{image.info.guest_address, image.info.guest_size}].maybe_same++;
+            }
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;
         }
         image.cpu_hash = hash;
     }
 
+    if (DbgProf::HashLog::Enabled()) {
+        auto& st = DbgProf::HashLog::Get();
+        std::scoped_lock lk{st.mutex};
+        auto& e = st.entries[{image.info.guest_address, image.info.guest_size}];
+        e.refreshes++;
+        e.flag_combo[static_cast<u32>(image.flags) & 7]++;
+        e.caller[refresh_caller & 3]++;
+        if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
+            False(image.flags & ImageFlagBits::CpuDirty)) {
+            e.maybe_path++;
+        }
+    }
     image.gpu_hash = 0;
 
     const u32 num_layers = image.info.resources.layers;

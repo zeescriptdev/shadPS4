@@ -194,11 +194,13 @@ public:
     void AssociateStencil(ImageId depth_id, const ImageInfo& depth_info);
 
     /// Updates image contents if it was modified by CPU.
-    void UpdateImage(ImageId image_id) {
+    void UpdateImage(ImageId image_id, u32 caller = 0) {
         Image& image = slot_images[image_id];
         TouchImage(image);
         TrackImage(image_id);
+        refresh_caller = caller;
         RefreshImage(image);
+        refresh_caller = 0;
     }
 
     /// Resolves overlap between existing cache image and pending merged image
@@ -216,6 +218,8 @@ public:
 
     /// Reuploads image contents.
     void RefreshImage(Image& image);
+    void PrintHashLog();
+    u32 refresh_caller{};
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,

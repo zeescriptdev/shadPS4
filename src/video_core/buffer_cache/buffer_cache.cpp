@@ -194,6 +194,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     if (DbgProf::Enabled()) {
         DbgProf::Count1(DbgProf::DlReal);
+        DbgProf::Count1(DbgProf::DlBytesKB);
         DbgProf::Get().ns[DbgProf::DlBytesKB].fetch_add(total_size_bytes * 1000 / 1024,
                                                          std::memory_order_relaxed);
         static std::atomic<u32> dl_logged{0};
