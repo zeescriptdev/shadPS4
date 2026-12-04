@@ -82,6 +82,7 @@ MARK="$OUT/.start"
 touch "$MARK"
 export VK_DRIVER_FILES="${AGENT_RUN_ICD:-$DIR/kosmickrisp_mesa_icd.json}"
 export DYLD_LIBRARY_PATH="${AGENT_RUN_LIBDIR:-$DIR}"
+export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-0}"
 {
   echo "build=$DIR"
   echo "tag=$TAG"
@@ -91,7 +92,7 @@ export DYLD_LIBRARY_PATH="${AGENT_RUN_LIBDIR:-$DIR}"
   echo "driver=$VK_DRIVER_FILES"
   echo "load_at_start:"
   ps -Ao %cpu,comm -r | head -6
-  env | grep -E '^(SHADPS4_|MESA_|KK_)' | sort
+  env | grep -E '^(SHADPS4_|MESA_|KK_|SDL_)' | sort
 } > "$OUT/run.txt"
 "$DIR/shadps4" -p "$PATCH" -g "$GAME" > "$OUT/terminal.log" 2>&1 &
 EMU=$!

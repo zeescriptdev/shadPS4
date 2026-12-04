@@ -45,11 +45,20 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 
 - Measurement scene (23:40): `tools/measure.py` changed, syntax-checked only, NOT run (hold on): new default `SHADPS4_DBG_AUTOPRESS=cross,cross,triangle,circle,cross,cross,cross,cross,cross,cross:2000`, new last table column `autopress`, old-header tables get a reduced row plus one warning. The edit went into project commit `9045c29` by `git add -A` before it was verified. Autopress grammar (`src/core/libraries/pad/pad.cpp:372-440`): `name,...[:period_ms]`, buttons only (cross, circle, triangle, square, options, up, down, left, right, l1, r1, l2, r2), starts 20 s after first pad use, one 100 ms press per period, round-robin forever; no sticks, no one-shot. Extended in commit `af4737f0` on `re4-macos-work` (patch `patches/gfx14-autopress.patch`, `build-gfx14` = gfx13 + this, built 23:47, never launched): `intro|loop[:period_ms]`, token `part[&part…][*ms]`, parts = the 13 buttons, `wait`, `lx+ lx- ly+ ly- rx+ rx- ry+ ry-` (+ = 255, - = 0; inference from `input_handler.cpp:880`, not tested in game: `ly-` is forward); default hold 100 ms buttons, 1000 ms sticks/wait; a step's slot is `max(period, hold)`; `SHADPS4_DBG_AUTOPRESS_DELAY_MS` overrides the 20 s start delay. Checked only in a standalone harness (`src/autopress-test/`: old vs new identical on 8 button-only strings, 960000 samples). `tools/measure.py` default is still the buttons-only string; switch it to a walking script once `build-gfx14` has been seen to walk.
 
+## 2026-12-04 findings (hold removed by the user 11:21)
+- Pad storm cause found and fixed in the launchers. With the pad in "Pro Controller" mode and SDL's Switch driver on, `build-gfx14` logged 874 pad device lines in 135 s (phantom "Nintendo Switch Pro Controller", zero GUID, slot -1, joystick ids to 303) and ran at 5–18 fps; with `SDL_JOYSTICK_HIDAPI_SWITCH=0` 2 lines, title 60 fps, gameplay 23–37 fps, 20 button events on slot 0 (who pressed: not checked). macOS logged 0 attach events both times: the storm is inside SDL. `play-re4.sh`, `run-re4.sh`, `tools/agent-run.sh` now export `SDL_JOYSTICK_HIDAPI_SWITCH=0` by default; the play guard and the `measure.py` skip only apply when it is set to something else. Table in `BUILDS.md`.
+- No crash in any pad-fix build run under the storm (gfx13 115 s, gfx14 135 s). The "unknown gamepad, ignored" line never appeared (0 hits), so the old ASSERT path was not exercised in these runs.
+- `SHADPS4_DBG_PAD` lines are `LOG_INFO`; the settings filter was `*:warning`, so `config/build-gfx11c.json`, `build-gfx13.json`, `build-gfx14.json` now add `Input:info` (gfx14 also `Lib.Pad:info`).
+- Real-gameplay measurement works: `tools/measure.py` default autopress is now `cross,cross,ly-*3000,rx+*700:1500` (older builds ignore the stick tokens and stand still in the world). `logs/scene-20261204/gfx14-walk1`: first frame 27 s, title 60.0, gameplay median 31.5 fps, min 0, 4 s below 5 fps, longest gap 4 s, GPU 54%/50%; screenshot shows Leon on the forest path, no menu, no obvious defect in that frame.
+- A run with Blender active (300% + 179% CPU) gave 5–10 fps: speed numbers only count when the load line is clean.
+- Emulator tags `re4-gfx13` (c5c8df97), `re4-gfx14` (af4737f0). Mirror still not updated (push denied).
+
 ## Next steps
-1. Make the measurement scene real gameplay (the autopress must not leave the case open), then Step 5 checks on `build-gfx12`.
-2. Review the `re4-gfx11c` diff (three files), then the no-pad launch check through `tools/agent-run.sh` (needs the hold off: ask the user). After that: commit in the emulator repo, tag, `BUILDS.md` row, project commit.
-3. User steps 2a (replug pad, `tools/pad-status.sh`, browser gamepad tester) and 2d (`SHADPS4_DBG_PAD=1 ./play-re4.sh --record build-gfx11c`, press buttons in the menu).
-4. `docs/README.md` and `docs/troubleshooting.md` were updated 23:15; still unknown there: driver restore commands from the bundle, meaning of several `SHADPS4_DBG_*` switches.
+1. Profile `build-gfx14` in real gameplay (`sample`, GPU thread) and pick ONE speed change; measure against `logs/scene-20261204/gfx14-walk1`.
+2. Same-scene comparison rows for `build-gfx11` and `build-gfx12` with the new default script.
+3. Stalls: 4 s below 5 fps while walking (pipeline compiles? not measured).
+4. User: step 2d on `build-gfx14` or `build-gfx11c` (press buttons, confirm input); mirror push; play test.
+5. Step 5 checks, then stable promotion; Haiku play session once smooth.
 
 ## Who does the work (user's rules)
 - Fable plans, writes briefs, reviews diffs and results; no feature code, except something crucial.

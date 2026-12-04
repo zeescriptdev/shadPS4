@@ -15,7 +15,7 @@
   },
   "Log": {
     "sync": false,
-    "filter": "*:warning Lib.SystemGesture:critical Lib.VrServiceDialog:critical Lib.HmdSetupDialog:critical Core.Linker:error",
+    "filter": "*:warning Lib.SystemGesture:critical Lib.VrServiceDialog:critical Lib.HmdSetupDialog:critical Core.Linker:error Input:info",
     "skip_duplicate": true
   }
 }

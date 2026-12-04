@@ -17,4 +17,5 @@ fi
 "$ROOT/tools/apply-config.sh" "$BUILD"
 export VK_DRIVER_FILES="$DIR/kosmickrisp_mesa_icd.json"
 export DYLD_LIBRARY_PATH="$DIR"
+export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-0}"
 exec "$DIR/shadps4" -p "$PATCH" -g "$GAME"

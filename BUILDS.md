@@ -7,8 +7,8 @@ Checksums are the first 12 hex chars of `shasum -a 256` (measured 2026-12-03). E
 | build-gfx11 | `re4-gfx11` (cb35f641), also `stable-20261203-build-gfx11` | `kk-gfx11` (bab26a9d5d6), also `stable-20261203-build-gfx11` | config/build-gfx11.json | 582e1a117982 | f87410972c5f | stable (user played without a crash) |
 | build-gfx11c | `re4-gfx11c` (45cf9877) = `re4-gfx11` + pad fix (patch gfx11c-pad.patch) | `kk-gfx11` (files copied from build-gfx11) | config/build-gfx11c.json | 33b8f6273d01 | f87410972c5f | built 2026-12-03 23:30, never launched; no-pad launch check and user pad test (2d) not done |
 | build-gfx12 | `re4-gfx12` (4deec4cd) | `kk-gfx12` (a8dba7b18e4) | config/build-gfx12.json | 02aabb8f65bb | a49ca12a898c | measured faster than build-gfx11 (see Measurements); Step 5 checks and user play not done |
-| build-gfx13 | `re4-macos-work` c5c8df97 = `re4-gfx12` + pad fix (no tag yet: tag when measured) | `kk-gfx12` (files copied from build-gfx12) | config/build-gfx13.json | 7d32f6c9db7a | a49ca12a898c | built 2026-12-03 23:35, never launched, not measured |
-| build-gfx14 | `re4-macos-work` af4737f0 = gfx13 + autopress extension (patch gfx14-autopress.patch; test tooling only, no tag yet) | `kk-gfx12` (files copied from build-gfx13) | config/build-gfx14.json | 70ae110f9c7c | a49ca12a898c | built 2026-12-03 23:47, never launched, not measured |
+| build-gfx13 | `re4-macos-work` c5c8df97 = `re4-gfx12` + pad fix (tag `re4-gfx13`) | `kk-gfx12` (files copied from build-gfx12) | config/build-gfx13.json | 7d32f6c9db7a | a49ca12a898c | ran 115 s with the pad in Pro Controller mode without a crash (2026-12-04 11:21, Blender was loading the machine, so no speed number) |
+| build-gfx14 | `re4-gfx14` (af4737f0) = gfx13 + autopress extension (patch gfx14-autopress.patch; test tooling) | `kk-gfx12` (files copied from build-gfx13) | config/build-gfx14.json | 70ae110f9c7c | a49ca12a898c | best so far: real-gameplay run 2026-12-04 11:29 (walking script): title 60 fps, gameplay median 31.5 fps, min 0, 4 s below 5 fps, 0 crash reports; Step 5 checks and user play not done |
 | build-gfx12-cpu | no tag (patch gfx12-cpu.patch, frame time; HANDOFF names commit 068be166 for it) | `kk-gfx11` (same dylib hash as build-gfx11) | config/default.json | 66dea31bed90 | f87410972c5f | bisect build, not verified |
 | build-gfx12-drv | `re4-gfx11` (same shadps4 hash as build-gfx11) | `kk-gfx12` (same dylib hash as build-gfx12) | config/default.json | 582e1a117982 | a49ca12a898c | bisect build, not verified |
 | build-gfx12-gfx2 | no tag (colour fix; HANDOFF names commit 4deec4cd; patch file gfx12-gfx.patch) | `kk-gfx11` (same dylib hash as build-gfx11) | config/default.json | 5a0f19c9b1b6 | f87410972c5f | bisect build, not verified |
@@ -32,6 +32,14 @@ Settings snapshots: only `build-gfx11.json`, `build-gfx12.json` and `build-gfx12
 | gfx12-run2 | build-gfx12 (run ended with status `timeout`, reason not checked) | 27 | 60.0 | 34.5 | 33 | 0 | 2 | 49/59 |
 
 Picture: `gfx12-run2-game.png` shows a thin dark horizontal line across the open case that `gfx11-run2-game.png` does not; not investigated.
+
+## Pad in "Pro Controller" mode (2026-12-04, build-gfx14, `SHADPS4_DBG_PAD=1`)
+| run | `SDL_JOYSTICK_HIDAPI_SWITCH` | pad device log lines | fps |
+|---|---|---|---|
+| `logs/agent-runs/20261204-112416-walk14` | unset | 874 in 135 s, joystick ids up to 303, phantom "Nintendo Switch Pro Controller" with zero GUID | 5–18 throughout, window capture failed |
+| `logs/agent-runs/20261204-112637-walk14-noswitch` (folder name: see logs) | 0 | 2 | title 60, gameplay 23–37 |
+
+The launchers now default `SDL_JOYSTICK_HIDAPI_SWITCH=0`. macOS reported 0 attach events in both runs, so this storm is inside SDL.
 
 ## Stable history
 - 2026-12-03 build-gfx11 (tags `stable-20261203-build-gfx11`)

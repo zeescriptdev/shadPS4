@@ -25,7 +25,7 @@ if ps -Ao comm | grep -q "/shadps4$"; then
   echo "shadPS4 is already running (maybe a test run). Close it or wait, then try again." >&2
   exit 1
 fi
-if (( FORCE_PAD == 0 )) && hidutil list 2>/dev/null | grep -q "Pro Controller"; then
+if (( FORCE_PAD == 0 )) && [[ "${SDL_JOYSTICK_HIDAPI_SWITCH:-0}" != "0" ]] && hidutil list 2>/dev/null | grep -q "Pro Controller"; then
   echo "The gamepad is in Nintendo 'Pro Controller' mode. In that mode it reconnects in a loop while the emulator runs (crash, no input)." >&2
   echo "Switch the pad to its Xbox / X-input mode, replug it, check with tools/pad-status.sh, then start again. To start anyway: --force-pad" >&2
   exit 1
@@ -33,6 +33,7 @@ fi
 "$ROOT/tools/apply-config.sh" "$BUILD"
 export VK_DRIVER_FILES="$DIR/kosmickrisp_mesa_icd.json"
 export DYLD_LIBRARY_PATH="$DIR"
+export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-0}"
 if (( RECORD == 0 )); then
   exec "$DIR/shadps4" -p "$PATCH" -g "$GAME"
 fi
@@ -47,7 +48,7 @@ export SHADPS4_DBG_FPS="${SHADPS4_DBG_FPS:-1}"
   echo "started=$(date '+%Y-%m-%d %H:%M:%S')"
   echo "binary_mtime=$(stat -f '%Sm' "$DIR/shadps4")"
   echo "driver_mtime=$(stat -f '%Sm' "$DIR/libvulkan_kosmickrisp.dylib")"
-  env | grep -E '^(SHADPS4_|MESA_)' | sort
+  env | grep -E '^(SHADPS4_|MESA_|SDL_)' | sort
 } > "$SESSION/session.txt"
 echo "Recording this session to $SESSION"
 "$DIR/shadps4" -p "$PATCH" -g "$GAME" > "$SESSION/terminal.log" 2>&1 &

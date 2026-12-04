@@ -15,7 +15,7 @@ COLUMNS = [
     "game_n", "game_fps_median", "game_fps_min", "game_seconds_below_5", "longest_gap_s",
     "gpu_title_avg", "gpu_game_avg", "run_dir", "autopress",
 ]
-DEFAULT_AUTOPRESS = "cross,cross,triangle,circle,cross,cross,cross,cross,cross,cross:2000"
+DEFAULT_AUTOPRESS = "cross,cross,ly-*3000,rx+*700:1500"
 TITLE_NEED = int(os.environ.get("MEASURE_TITLE_S", "30"))
 GAME_NEED = int(os.environ.get("MEASURE_GAME_S", "60"))
 MAX_RUN = int(os.environ.get("MEASURE_MAX_RUN", "240"))
@@ -127,7 +127,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     row = {"time": time.strftime("%H:%M:%S"), "label": label, "build": build, "extra_env": " ".join(extra)}
 
-    if pad_mode() == "pro":
+    if pad_mode() == "pro" and os.environ.get("SDL_JOYSTICK_HIDAPI_SWITCH", "0") != "0":
         row["status"] = "skipped-pad-in-pro-mode"
         write_row(out_dir, row)
         return 5
