@@ -57,6 +57,34 @@ static u64 HashBackingMemory(VAddr virtual_addr, u64 size) {
     return hash;
 }
 
+static bool VerifyGpuHash(Image& image, const char* where) {
+    auto& st = DbgProf::HashLog::Check();
+    const u64 now = DbgProf::Now();
+    u64 last = st.last_print.load();
+    if (last == 0) {
+        st.last_print.store(now);
+    } else if (now - last >= 1000000000ULL && st.last_print.compare_exchange_strong(last, now)) {
+        LOG_WARNING(Render_Vulkan, "DBG hashcheck: checks={} mismatches={}", st.checks.load(),
+                    st.mismatches.load());
+        st.lines.store(0);
+    }
+    st.checks.fetch_add(1);
+    const u64 fresh = HashBackingMemory(image.info.guest_address, image.info.guest_size);
+    if (fresh == image.gpu_hash) {
+        return true;
+    }
+    st.mismatches.fetch_add(1);
+    if (st.lines.fetch_add(1) < 20) {
+        LOG_WARNING(Render_Vulkan,
+                    "DBG hashcheck MISMATCH at={} addr={:#x} size={:#x} flags={:#x} old={:#x} "
+                    "new={:#x}",
+                    where, image.info.guest_address, image.info.guest_size,
+                    static_cast<u32>(image.flags), image.gpu_hash, fresh);
+    }
+    image.gpu_hash = fresh;
+    return false;
+}
+
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                            Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
                            BufferCache& buffer_cache_, PageManager& page_manager_)
@@ -430,6 +458,9 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
     }
     const auto hash_image = [&](Image& image) {
         DbgProf::Count1(DbgProf::ScanImgs);
+        if (image.gpu_hash != 0 && DbgProf::HashLog::CheckEnabled()) {
+            VerifyGpuHash(image, "skip");
+        }
         if (image.gpu_hash == 0) {
             DbgProf::Scope prof_hash{DbgProf::HashImg};
             DbgProf::Count1(DbgProf::HashKB);
@@ -1124,7 +1155,13 @@ void TextureCache::RefreshImage(Image& image) {
             e.maybe_path++;
         }
     }
-    image.gpu_hash = 0;
+    if (True(image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty))) {
+        image.gpu_hash = 0;
+    } else if (image.gpu_hash != 0 && DbgProf::HashLog::CheckEnabled()) {
+        if (!VerifyGpuHash(image, "keep")) {
+            image.gpu_hash = 0;
+        }
+    }
 
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;

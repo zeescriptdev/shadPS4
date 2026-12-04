@@ -174,6 +174,26 @@ inline State& Get() {
     return state;
 }
 
-} // namespace HashLog
+inline bool CheckEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("SHADPS4_DBG_HASHCHECK");
+        return v && std::atoi(v) >= 1;
+    }();
+    return enabled;
+}
+
+struct CheckState {
+    std::atomic<u64> checks{};
+    std::atomic<u64> mismatches{};
+    std::atomic<u64> last_print{};
+    std::atomic<u32> lines{};
+};
+
+inline CheckState& Check() {
+    static CheckState state;
+    return state;
+}
+
+}
 
 } // namespace DbgProf
