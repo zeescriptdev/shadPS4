@@ -80,6 +80,9 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 ## Checkpoint 2026-12-04 12:50: build-gfx18 is the user's playable build
 - User: "this build 18 is really good; I'm at least able to play the game". Tags `re4-gfx18` and `playable-20261204-build-gfx18` on emulator commit `d167d4e6`; project tag `playable-20261204-build-gfx18`. Not `stable`: Step 5 checks not done and the blinking is open. Do not replace or rebuild the `build-gfx18` folder; new work goes into new build folders.
 
+## GitHub (2026-12-04 12:55, on the user's instruction)
+- Pushed to the fork `zeescriptdev/shadPS4`: branches `re4-macos-work` (HEAD `d167d4e6`) and `re4-gfx11c`; tags `re4-gfx11`, `re4-gfx11c`, `re4-gfx12`, `re4-gfx13`, `re4-gfx14`, `re4-gfx17`, `re4-gfx18`, `playable-20261204-build-gfx18`. The scratchpad is no longer the only copy of the emulator source. Not pushed: the project repo (tools, docs, patches, settings) and the Mesa driver commits (local bundle `git/mesa-kk-re4.bundle` only holds up to `kk-gfx12`). Local mirror `git/shadPS4.git` still not updated. From now on push each new build tag to `zee` as it is made.
+
 ## Next steps
 1. Profile `build-gfx14` in real gameplay (`sample`, GPU thread) and pick ONE speed change; measure against `logs/scene-20261204/gfx14-walk1`.
 2. Same-scene comparison rows for `build-gfx11` and `build-gfx12` with the new default script.
