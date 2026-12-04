@@ -1,0 +1,256 @@
+From 88e2011537966822362e98f2c9e2aae02c7b9621 Mon Sep 17 00:00:00 2001
+From: zeescriptdev <zeeshan111100@gmail.com>
+Date: Fri, 4 Dec 2026 11:41:24 +0530
+Subject: [PATCH] SHADPS4_DBG_PAD: trace stick values from SDL event to pad
+ read, log SDL mapping
+
+---
+ src/core/libraries/pad/pad.cpp | 25 ++++++++++++++++++-
+ src/input/controller.cpp       | 37 ++++++++++++++++++++++++++--
+ src/input/input_handler.cpp    | 45 ++++++++++++++++++++++++++++++++++
+ src/sdl_window.cpp             | 23 ++++++++++++++++-
+ 4 files changed, 126 insertions(+), 4 deletions(-)
+
+diff --git a/src/core/libraries/pad/pad.cpp b/src/core/libraries/pad/pad.cpp
+index 68c860dd..c112818c 100644
+--- a/src/core/libraries/pad/pad.cpp
++++ b/src/core/libraries/pad/pad.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <chrono>
++#include <cstring>
+ #include <cstdlib>
+ #include <string>
+ #include <vector>
+@@ -669,7 +670,29 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
+     auto& controller = *it->second;
+     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
+     const int ret_num = controller.ReadStates(states.data(), num);
+-    return ProcessStates(pData, states.data(), ret_num);
++    const int result = ProcessStates(pData, states.data(), ret_num);
++    static const bool dbg_pad = [] {
++        const char* v = std::getenv("SHADPS4_DBG_PAD");
++        return v != nullptr && std::strcmp(v, "1") == 0;
++    }();
++    if (dbg_pad && result > 0) {
++        static std::chrono::steady_clock::time_point last_log{};
++        const int idx = result - 1;
++        const auto& d = pData[idx];
++        const bool active = std::abs(d.leftStick.x - 128) > 20 ||
++                            std::abs(d.leftStick.y - 128) > 20 ||
++                            std::abs(d.rightStick.x - 128) > 20 ||
++                            std::abs(d.rightStick.y - 128) > 20 ||
++                            static_cast<u32>(d.buttons) != 0;
++        const auto now = std::chrono::steady_clock::now();
++        if (active && now - last_log >= std::chrono::milliseconds(500)) {
++            last_log = now;
++            LOG_WARNING(Lib_Pad, "DBG_PAD pad-read: lx {} ly {} rx {} ry {} buttons {:#x}",
++                        d.leftStick.x, d.leftStick.y, d.rightStick.x, d.rightStick.y,
++                        static_cast<u32>(d.buttons));
++        }
++    }
++    return result;
+ }
+ 
+ int PS4_SYSV_ABI scePadReadBlasterForTracker() {
+diff --git a/src/input/controller.cpp b/src/input/controller.cpp
+index 2c8013ee..923f0fac 100644
+--- a/src/input/controller.cpp
++++ b/src/input/controller.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+@@ -22,6 +23,21 @@ namespace Input {
+ 
+ using Libraries::Pad::OrbisPadButtonDataOffset;
+ 
++static bool DebugPadEnabled();
++
++static bool DbgAxisThrottle(int axis) {
++    static std::array<std::chrono::steady_clock::time_point, 8> last{};
++    if (axis < 0 || axis >= 8) {
++        return false;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - last[axis] < std::chrono::milliseconds(250)) {
++        return false;
++    }
++    last[axis] = now;
++    return true;
++}
++
+ namespace {
+ 
+ void CalculateOrientation(const Libraries::Pad::OrbisFVector3& angular_velocity, float delta_time,
+@@ -105,6 +121,13 @@ void GameController::Axis(Input::Axis axis, int value, bool smooth) {
+     std::lock_guard lock{m_state_mutex};
+     const u64 timestamp = Libraries::Kernel::sceKernelGetProcessTime();
+     m_state.OnAxis(axis, value, timestamp, smooth);
++    if (DebugPadEnabled() && DbgAxisThrottle(static_cast<int>(axis))) {
++        LOG_WARNING(Input, "DBG_PAD axis-state: slot {} lx {} ly {} rx {} ry {}", user_id,
++                    m_state.axes[static_cast<int>(Axis::LeftX)],
++                    m_state.axes[static_cast<int>(Axis::LeftY)],
++                    m_state.axes[static_cast<int>(Axis::RightX)],
++                    m_state.axes[static_cast<int>(Axis::RightY)]);
++    }
+     PushStateLocked(timestamp);
+ }
+ 
+@@ -156,6 +179,16 @@ void GameController::SetTouchpadState(int touch_index, bool touch_down, float x,
+ void GameController::ConnectController(SDL_Gamepad* pad) {
+     std::lock_guard lock{m_state_mutex};
+     m_sdl_gamepad = pad;
++    if (pad != nullptr && DebugPadEnabled()) {
++        char* mapping = SDL_GetGamepadMapping(pad);
++        const char* pname = SDL_GetGamepadName(pad);
++        LOG_WARNING(Input, "DBG_PAD mapping: type {} name \"{}\" mapping \"{}\"",
++                    static_cast<int>(SDL_GetGamepadType(pad)), pname ? pname : "(null)",
++                    mapping ? mapping : "(null)");
++        if (mapping != nullptr) {
++            SDL_free(mapping);
++        }
++    }
+     if (override_colour) {
+         SetLightBarRGB({});
+     }
+@@ -303,7 +336,7 @@ void GameControllers::TryOpenSDLControllers() {
+             if (!still_connected) {
+                 if (DebugPadEnabled()) {
+                     const char* name = SDL_GetGamepadName(pad);
+-                    LOG_INFO(Input, "DBG_PAD disconnect: slot {} id {} name \"{}\"", i, id,
++                    LOG_WARNING(Input, "DBG_PAD disconnect: slot {} id {} name \"{}\"", i, id,
+                              name ? name : "(null)");
+                 }
+                 SDL_CloseGamepad(pad);
+@@ -384,7 +417,7 @@ void GameControllers::TryOpenSDLControllers() {
+                     break;
+                 }
+             }
+-            LOG_INFO(Input, "DBG_PAD device: id {} name \"{}\" guid {} slot {}", id,
++            LOG_WARNING(Input, "DBG_PAD device: id {} name \"{}\" guid {} slot {}", id,
+                      name ? name : "(null)", guid_str, slot);
+         }
+     }
+diff --git a/src/input/input_handler.cpp b/src/input/input_handler.cpp
+index 58332b63..39a95205 100644
+--- a/src/input/input_handler.cpp
++++ b/src/input/input_handler.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include "input_handler.h"
+ 
++#include <array>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
+ #include <fstream>
+ #include <iostream>
+ #include <list>
+@@ -231,6 +235,27 @@ std::list<std::pair<InputEvent, bool>> pressed_keys;
+ std::list<InputID> toggled_keys;
+ static std::vector<BindingConnection> connections;
+ 
++static bool DbgPadEnabled() {
++    static const bool enabled = [] {
++        const char* v = std::getenv("SHADPS4_DBG_PAD");
++        return v != nullptr && std::strcmp(v, "1") == 0;
++    }();
++    return enabled;
++}
++
++static bool DbgAxisThrottle(int axis) {
++    static std::array<std::chrono::steady_clock::time_point, 8> last{};
++    if (axis < 0 || axis >= 8) {
++        return false;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - last[axis] < std::chrono::milliseconds(250)) {
++        return false;
++    }
++    last[axis] = now;
++    return true;
++}
++
+ GameControllers ControllerOutput::controllers =
+     *Common::Singleton<Input::GameControllers>::Instance();
+ 
+@@ -674,6 +699,26 @@ InputEvent InputBinding::GetInputEventFromSDLEvent(const SDL_Event& e) {
+             return InputEvent(InputID(InputType::Count, SDL_UNMAPPED, 0));
+         }
+         gamepad = pad_index + 1;
++        if (DbgPadEnabled() && DbgAxisThrottle(e.gaxis.axis)) {
++            const InputID axis_id{InputType::Axis, (u32)e.gaxis.axis, gamepad};
++            bool found = false;
++            for (const auto& c : connections) {
++                if (c.output == nullptr) {
++                    continue;
++                }
++                for (const auto& k : c.binding.keys) {
++                    if (k == axis_id) {
++                        found = true;
++                        LOG_WARNING(Input, "DBG_PAD axis-bound: axis {} -> {}", e.gaxis.axis,
++                                    c.output->IsAxis() ? static_cast<int>(c.output->axis) : -1);
++                        break;
++                    }
++                }
++            }
++            if (!found) {
++                LOG_WARNING(Input, "DBG_PAD axis-unbound: axis {}", e.gaxis.axis);
++            }
++        }
+         return InputEvent({InputType::Axis, (u32)e.gaxis.axis, gamepad}, true, e.gaxis.value / 256);
+     default:
+         return InputEvent();
+diff --git a/src/sdl_window.cpp b/src/sdl_window.cpp
+index 68dc3515..bdb86a59 100644
+--- a/src/sdl_window.cpp
++++ b/src/sdl_window.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <array>
++#include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+ #include <SDL3/SDL_events.h>
+@@ -412,10 +414,29 @@ static bool DebugPadEnabled() {
+     return enabled;
+ }
+ 
++static bool DbgAxisThrottle(int axis) {
++    static std::array<std::chrono::steady_clock::time_point, 8> last{};
++    if (axis < 0 || axis >= 8) {
++        return false;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - last[axis] < std::chrono::milliseconds(250)) {
++        return false;
++    }
++    last[axis] = now;
++    return true;
++}
++
+ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
++    if (DebugPadEnabled() && event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
++        DbgAxisThrottle(event->gaxis.axis)) {
++        LOG_WARNING(Input, "DBG_PAD axis-event: id {} axis {} value {} slot {}", event->gaxis.which,
++                    event->gaxis.axis, event->gaxis.value,
++                    controllers.GetGamepadIndexFromJoystickId(event->gaxis.which));
++    }
+     if (DebugPadEnabled() && (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+                               event->type == SDL_EVENT_GAMEPAD_BUTTON_UP)) {
+-        LOG_INFO(Input, "DBG_PAD button: id {} button {} down {} slot {}", event->gbutton.which,
++        LOG_WARNING(Input, "DBG_PAD button: id {} button {} down {} slot {}", event->gbutton.which,
+                  event->gbutton.button, event->gbutton.down,
+                  controllers.GetGamepadIndexFromJoystickId(event->gbutton.which));
+     }
+-- 
+2.54.0 (Apple Git-157)
+
