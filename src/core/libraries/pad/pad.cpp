@@ -15,6 +15,7 @@
 #include "core/user_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
+#include "input/switch_raw_sticks.h"
 #include "pad.h"
 
 #include <algorithm>
@@ -585,7 +586,8 @@ DbgAutopressSample DbgAutopressNow() {
 }
 } // namespace
 
-int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
+int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
+                  bool use_raw_sticks = false, bool* raw_used = nullptr) {
     if (num > 0 && !states[0].connected && !GetDbgAutopress().enabled) {
         pData[0] = {};
         pData[0].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -622,6 +624,26 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
         pData[i].rightStick.y = autopress.axis_set[3]
                                     ? autopress.axis_value[3]
                                     : states[i].axes[static_cast<int>(Input::Axis::RightY)];
+        if (use_raw_sticks) {
+            const auto raw = Input::SwitchRawSticks::Get();
+            if (raw.active) {
+                if (!autopress.axis_set[0] && raw.lx != 128) {
+                    pData[i].leftStick.x = raw.lx;
+                }
+                if (!autopress.axis_set[1] && raw.ly != 128) {
+                    pData[i].leftStick.y = raw.ly;
+                }
+                if (!autopress.axis_set[2] && raw.rx != 128) {
+                    pData[i].rightStick.x = raw.rx;
+                }
+                if (!autopress.axis_set[3] && raw.ry != 128) {
+                    pData[i].rightStick.y = raw.ry;
+                }
+                if (raw_used != nullptr) {
+                    *raw_used = true;
+                }
+            }
+        }
         pData[i].analogButtons.l2 = states[i].axes[static_cast<int>(Input::Axis::TriggerLeft)];
         pData[i].analogButtons.r2 = states[i].axes[static_cast<int>(Input::Axis::TriggerRight)];
         pData[i].acceleration.x = states[i].acceleration.x * 0.098;
@@ -670,7 +692,18 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     auto& controller = *it->second;
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
-    const int result = ProcessStates(pData, states.data(), ret_num);
+    bool use_raw = controller.IsSwitchProPad();
+    if (!use_raw) {
+        int connected = 0;
+        for (size_t c = 0; c < 4; ++c) {
+            if ((*Common::Singleton<Input::GameControllers>::Instance())[c]->m_sdl_gamepad != nullptr) {
+                ++connected;
+            }
+        }
+        use_raw = connected == 1 && controller.m_sdl_gamepad != nullptr;
+    }
+    bool raw_used = false;
+    const int result = ProcessStates(pData, states.data(), ret_num, use_raw, &raw_used);
     static const bool dbg_pad = [] {
         const char* v = std::getenv("SHADPS4_DBG_PAD");
         return v != nullptr && std::strcmp(v, "1") == 0;
@@ -685,11 +718,17 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
                             std::abs(d.rightStick.y - 128) > 20 ||
                             static_cast<u32>(d.buttons) != 0;
         const auto now = std::chrono::steady_clock::now();
+        static int last_raw = -1;
+        const int raw_now = raw_used ? 1 : 0;
+        if (raw_now != last_raw) {
+            last_raw = raw_now;
+            LOG_WARNING(Lib_Pad, "DBG_PAD raw sticks {}", raw_now ? "active" : "inactive");
+        }
         if (active && now - last_log >= std::chrono::milliseconds(500)) {
             last_log = now;
-            LOG_WARNING(Lib_Pad, "DBG_PAD pad-read: lx {} ly {} rx {} ry {} buttons {:#x}",
+            LOG_WARNING(Lib_Pad, "DBG_PAD pad-read: lx {} ly {} rx {} ry {} buttons {:#x} raw={}",
                         d.leftStick.x, d.leftStick.y, d.rightStick.x, d.rightStick.y,
-                        static_cast<u32>(d.buttons));
+                        static_cast<u32>(d.buttons), raw_now);
         }
     }
     return result;

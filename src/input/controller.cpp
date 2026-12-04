@@ -204,6 +204,14 @@ void GameController::ConnectController(SDL_Gamepad* pad) {
     PushStateLocked();
 }
 
+bool GameController::IsSwitchProPad() const {
+    SDL_Gamepad* pad = m_sdl_gamepad;
+    if (pad == nullptr) {
+        return false;
+    }
+    return SDL_GetGamepadVendor(pad) == 0x057e && SDL_GetGamepadProduct(pad) == 0x2009;
+}
+
 void GameController::DisconnectController() {
     std::lock_guard lock{m_state_mutex};
     m_states_queue.Clear();

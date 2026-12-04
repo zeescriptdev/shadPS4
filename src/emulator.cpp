@@ -14,6 +14,7 @@
 
 #include "common/debug.h"
 #include "common/logging/log.h"
+#include "input/switch_raw_sticks.h"
 #include "common/string_util.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
@@ -94,6 +95,7 @@ void Emulator::Shutdown() {
         return;
     }
     in_shutdown = true;
+    Input::SwitchRawSticks::Stop();
     std::scoped_lock l{exit_mutex};
     if (exit_done) {
         return;
@@ -574,6 +576,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     // Initialize components
     memory = Core::Memory::Instance();
     controllers = Common::Singleton<Input::GameControllers>::Instance();
+    Input::SwitchRawSticks::Start();
     linker = Common::Singleton<Core::Linker>::Instance();
 
     // Load renderdoc module
