@@ -53,6 +53,13 @@ Run the game on this Mac (Apple M5 Max, 64 GB) with correct graphics, good speed
 - A run with Blender active (300% + 179% CPU) gave 5–10 fps: speed numbers only count when the load line is clean.
 - Emulator tags `re4-gfx13` (c5c8df97), `re4-gfx14` (af4737f0). Mirror still not updated (push denied).
 
+## Profile of build-gfx14 in real gameplay (2026-12-04 11:33, `logs/scene-20261204/profile14-steady.txt`, `-steady2.txt`; 227 and 67 samples, coarse)
+- The GPU command thread is the bottleneck (97% running in steady2); game threads and present thread mostly idle.
+- GPU thread shares: `Rasterizer::DrawIndirect` 64–78%; `BindResources` 23–27% (`ObtainBuffer` 14–21%); driver `kk_draw_impl` 19–31%; `HashBackingMemory` (XXH3, via `TextureCache::MarkAsMaybeGpuDirty`, `texture_cache.cpp:38`, `:388-425`) 10–15%; `DispatchDirect` 17–25%; `GetGraphicsPipeline` 4% (no compile stall seen).
+- Stall candidate (inference, one sample overlaps one stall): the present thread holds `submit_mutex` (`vk_scheduler.cpp:14`, `:194`) while `vkQueueSubmit` sits in `kk_device_make_resources_resident` → `IOGPUResourceSetPurgeable` (34% of that thread), and the GPU thread waits on the same mutex (33%). The run had 4 stalls of 0–6 s. A stall sample was not caught.
+- Ranked candidates (gains are estimates): 1. residency/submit-lock stall; 2. incremental or lazy GPU-dirty hash; 3. per-draw bind and dispatch batching.
+- In progress 11:38: Sonnet agent adds `SHADPS4_DBG_PAD` stick tracing → `build-gfx15` (user reports the left stick dead in Pro Controller mode with the Switch driver off; buttons work; cause not known).
+
 ## Next steps
 1. Profile `build-gfx14` in real gameplay (`sample`, GPU thread) and pick ONE speed change; measure against `logs/scene-20261204/gfx14-walk1`.
 2. Same-scene comparison rows for `build-gfx11` and `build-gfx12` with the new default script.
