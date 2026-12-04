@@ -1,0 +1,468 @@
+From d167d4e676f0db107bcf0c489474b3452c762698 Mon Sep 17 00:00:00 2001
+From: zeescriptdev <zeeshan111100@gmail.com>
+Date: Fri, 4 Dec 2026 12:22:54 +0530
+Subject: [PATCH] Read Switch-mode pad sticks from raw HID reports when SDL
+ delivers none
+
+---
+ CMakeLists.txt                  |   2 +
+ src/core/libraries/pad/pad.cpp  |  47 +++++-
+ src/emulator.cpp                |   3 +
+ src/input/controller.cpp        |   8 +
+ src/input/controller.h          |   1 +
+ src/input/switch_raw_sticks.cpp | 257 ++++++++++++++++++++++++++++++++
+ src/input/switch_raw_sticks.h   |  17 +++
+ 7 files changed, 331 insertions(+), 4 deletions(-)
+ create mode 100644 src/input/switch_raw_sticks.cpp
+ create mode 100644 src/input/switch_raw_sticks.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8d598879..e290ff52 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1331,6 +1331,8 @@ set(INPUT src/input/controller.cpp
+           src/input/input_handler.h
+           src/input/input_mouse.cpp
+           src/input/input_mouse.h
++          src/input/switch_raw_sticks.cpp
++          src/input/switch_raw_sticks.h
+ )
+ 
+ set(EMULATOR src/emulator.cpp
+diff --git a/src/core/libraries/pad/pad.cpp b/src/core/libraries/pad/pad.cpp
+index c112818c..3d9e3844 100644
+--- a/src/core/libraries/pad/pad.cpp
++++ b/src/core/libraries/pad/pad.cpp
+@@ -15,6 +15,7 @@
+ #include "core/user_settings.h"
+ #include "imgui/renderer/imgui_core.h"
+ #include "input/controller.h"
++#include "input/switch_raw_sticks.h"
+ #include "pad.h"
+ 
+ #include <algorithm>
+@@ -585,7 +586,8 @@ DbgAutopressSample DbgAutopressNow() {
+ }
+ } // namespace
+ 
+-int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
++int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num,
++                  bool use_raw_sticks = false, bool* raw_used = nullptr) {
+     if (num > 0 && !states[0].connected && !GetDbgAutopress().enabled) {
+         pData[0] = {};
+         pData[0].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+@@ -622,6 +624,26 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
+         pData[i].rightStick.y = autopress.axis_set[3]
+                                     ? autopress.axis_value[3]
+                                     : states[i].axes[static_cast<int>(Input::Axis::RightY)];
++        if (use_raw_sticks) {
++            const auto raw = Input::SwitchRawSticks::Get();
++            if (raw.active) {
++                if (!autopress.axis_set[0] && raw.lx != 128) {
++                    pData[i].leftStick.x = raw.lx;
++                }
++                if (!autopress.axis_set[1] && raw.ly != 128) {
++                    pData[i].leftStick.y = raw.ly;
++                }
++                if (!autopress.axis_set[2] && raw.rx != 128) {
++                    pData[i].rightStick.x = raw.rx;
++                }
++                if (!autopress.axis_set[3] && raw.ry != 128) {
++                    pData[i].rightStick.y = raw.ry;
++                }
++                if (raw_used != nullptr) {
++                    *raw_used = true;
++                }
++            }
++        }
+         pData[i].analogButtons.l2 = states[i].axes[static_cast<int>(Input::Axis::TriggerLeft)];
+         pData[i].analogButtons.r2 = states[i].axes[static_cast<int>(Input::Axis::TriggerRight)];
+         pData[i].acceleration.x = states[i].acceleration.x * 0.098;
+@@ -670,7 +692,18 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
+     auto& controller = *it->second;
+     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
+     const int ret_num = controller.ReadStates(states.data(), num);
+-    const int result = ProcessStates(pData, states.data(), ret_num);
++    bool use_raw = controller.IsSwitchProPad();
++    if (!use_raw) {
++        int connected = 0;
++        for (size_t c = 0; c < 4; ++c) {
++            if ((*Common::Singleton<Input::GameControllers>::Instance())[c]->m_sdl_gamepad != nullptr) {
++                ++connected;
++            }
++        }
++        use_raw = connected == 1 && controller.m_sdl_gamepad != nullptr;
++    }
++    bool raw_used = false;
++    const int result = ProcessStates(pData, states.data(), ret_num, use_raw, &raw_used);
+     static const bool dbg_pad = [] {
+         const char* v = std::getenv("SHADPS4_DBG_PAD");
+         return v != nullptr && std::strcmp(v, "1") == 0;
+@@ -685,11 +718,17 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
+                             std::abs(d.rightStick.y - 128) > 20 ||
+                             static_cast<u32>(d.buttons) != 0;
+         const auto now = std::chrono::steady_clock::now();
++        static int last_raw = -1;
++        const int raw_now = raw_used ? 1 : 0;
++        if (raw_now != last_raw) {
++            last_raw = raw_now;
++            LOG_WARNING(Lib_Pad, "DBG_PAD raw sticks {}", raw_now ? "active" : "inactive");
++        }
+         if (active && now - last_log >= std::chrono::milliseconds(500)) {
+             last_log = now;
+-            LOG_WARNING(Lib_Pad, "DBG_PAD pad-read: lx {} ly {} rx {} ry {} buttons {:#x}",
++            LOG_WARNING(Lib_Pad, "DBG_PAD pad-read: lx {} ly {} rx {} ry {} buttons {:#x} raw={}",
+                         d.leftStick.x, d.leftStick.y, d.rightStick.x, d.rightStick.y,
+-                        static_cast<u32>(d.buttons));
++                        static_cast<u32>(d.buttons), raw_now);
+         }
+     }
+     return result;
+diff --git a/src/emulator.cpp b/src/emulator.cpp
+index 10426112..dea9507f 100644
+--- a/src/emulator.cpp
++++ b/src/emulator.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "common/debug.h"
+ #include "common/logging/log.h"
++#include "input/switch_raw_sticks.h"
+ #include "common/string_util.h"
+ #include "common/thread.h"
+ #include "core/emulator_settings.h"
+@@ -94,6 +95,7 @@ void Emulator::Shutdown() {
+         return;
+     }
+     in_shutdown = true;
++    Input::SwitchRawSticks::Stop();
+     std::scoped_lock l{exit_mutex};
+     if (exit_done) {
+         return;
+@@ -574,6 +576,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+     // Initialize components
+     memory = Core::Memory::Instance();
+     controllers = Common::Singleton<Input::GameControllers>::Instance();
++    Input::SwitchRawSticks::Start();
+     linker = Common::Singleton<Core::Linker>::Instance();
+ 
+     // Load renderdoc module
+diff --git a/src/input/controller.cpp b/src/input/controller.cpp
+index 923f0fac..023cdb60 100644
+--- a/src/input/controller.cpp
++++ b/src/input/controller.cpp
+@@ -204,6 +204,14 @@ void GameController::ConnectController(SDL_Gamepad* pad) {
+     PushStateLocked();
+ }
+ 
++bool GameController::IsSwitchProPad() const {
++    SDL_Gamepad* pad = m_sdl_gamepad;
++    if (pad == nullptr) {
++        return false;
++    }
++    return SDL_GetGamepadVendor(pad) == 0x057e && SDL_GetGamepadProduct(pad) == 0x2009;
++}
++
+ void GameController::DisconnectController() {
+     std::lock_guard lock{m_state_mutex};
+     m_states_queue.Clear();
+diff --git a/src/input/controller.h b/src/input/controller.h
+index 6505cc04..1121e42c 100644
+--- a/src/input/controller.h
++++ b/src/input/controller.h
+@@ -104,6 +104,7 @@ public:
+     Colour GetLightBarRGB();
+     void PollLightColour();
+     bool SetVibration(u8 smallMotor, u8 largeMotor);
++    bool IsSwitchProPad() const;
+     void SetTouchpadState(int touchIndex, bool touchDown, float x, float y);
+ 
+     float gyro_buf[3] = {0.0f, 0.0f, 0.0f}, accel_buf[3] = {0.0f, 9.81f, 0.0f};
+diff --git a/src/input/switch_raw_sticks.cpp b/src/input/switch_raw_sticks.cpp
+new file mode 100644
+index 00000000..264be61d
+--- /dev/null
++++ b/src/input/switch_raw_sticks.cpp
+@@ -0,0 +1,257 @@
++#include "input/switch_raw_sticks.h"
++#include "common/logging/log.h"
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <chrono>
++#include <thread>
++
++#ifdef __APPLE__
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/hid/IOHIDManager.h>
++#include <mach/mach_time.h>
++#endif
++
++namespace Input::SwitchRawSticks {
++
++static void LogInfo(const char* msg) {
++    LOG_INFO(Input, "SwitchRawSticks: {}", msg);
++}
++static void LogWarn(const char* msg) {
++    LOG_WARNING(Input, "SwitchRawSticks: {}", msg);
++}
++
++std::uint8_t MapAxis(std::uint16_t raw, bool invert) {
++    constexpr int centre = 2048;
++    constexpr int dead = 96;
++    constexpr int top = 4080;
++    int v = raw > 4095 ? 4095 : raw;
++    int out;
++    if (v >= centre - dead && v <= centre + dead) {
++        out = 128;
++    } else if (v < centre) {
++        const int lo = centre - dead;
++        out = v * 128 / lo;
++        if (out > 127) {
++            out = 127;
++        }
++    } else {
++        const int hi = centre + dead;
++        out = 128 + (v - hi) * 127 / (top - hi);
++        if (out > 255) {
++            out = 255;
++        }
++        if (out < 129) {
++            out = 129;
++        }
++    }
++    if (invert) {
++        out = 255 - out;
++        if (out == 127) {
++            out = 128;
++        }
++        if (v >= centre - dead && v <= centre + dead) {
++            out = 128;
++        }
++    }
++    return static_cast<std::uint8_t>(out);
++}
++
++#ifdef __APPLE__
++
++namespace {
++
++constexpr std::uint64_t ActiveWindowNs = 250'000'000ull;
++
++std::mutex g_mutex;
++std::atomic<bool> g_running{false};
++std::atomic<bool> g_env_checked{false};
++std::atomic<bool> g_env_enabled{true};
++std::thread* g_thread = nullptr;
++std::atomic<CFRunLoopRef> g_loop{nullptr};
++
++std::atomic<std::uint32_t> g_packed{0x80808080u};
++std::atomic<std::uint64_t> g_last_ns{0};
++std::atomic<bool> g_have{false};
++std::atomic<int> g_devices{0};
++
++std::uint64_t NowNs() {
++    static mach_timebase_info_data_t tb{};
++    if (tb.denom == 0) {
++        mach_timebase_info(&tb);
++    }
++    return mach_absolute_time() * tb.numer / tb.denom;
++}
++
++struct DevCtx {
++    std::uint8_t buf[256];
++};
++
++void OnReport(void*, IOReturn, void*, IOHIDReportType, std::uint32_t, std::uint8_t* report,
++              CFIndex len) {
++    if (report == nullptr || len < 12) {
++        return;
++    }
++    const std::uint8_t id = report[0];
++    if (id != 0x30 && id != 0x21 && id != 0x31) {
++        return;
++    }
++    const std::uint16_t lx = report[6] | ((report[7] & 0x0F) << 8);
++    const std::uint16_t ly = (report[7] >> 4) | (report[8] << 4);
++    const std::uint16_t rx = report[9] | ((report[10] & 0x0F) << 8);
++    const std::uint16_t ry = (report[10] >> 4) | (report[11] << 4);
++    const std::uint32_t packed = static_cast<std::uint32_t>(MapAxis(lx, false)) |
++                                 (static_cast<std::uint32_t>(MapAxis(ly, true)) << 8) |
++                                 (static_cast<std::uint32_t>(MapAxis(rx, false)) << 16) |
++                                 (static_cast<std::uint32_t>(MapAxis(ry, true)) << 24);
++    g_packed.store(packed, std::memory_order_relaxed);
++    g_last_ns.store(NowNs(), std::memory_order_release);
++    g_have.store(true, std::memory_order_release);
++}
++
++void OnMatch(void* ctx, IOReturn, void*, IOHIDDeviceRef dev) {
++    if (IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
++        LogWarn("IOHIDDeviceOpen failed");
++        return;
++    }
++    const int n = g_devices.fetch_add(1) + 1;
++    if (n > 1) {
++        LogWarn("more than one matching device, last report wins");
++    }
++    auto* ctxbuf = new DevCtx();
++    IOHIDDeviceRegisterInputReportCallback(dev, ctxbuf->buf, sizeof(ctxbuf->buf), OnReport,
++                                           ctxbuf);
++    IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
++    LogInfo("device attached");
++}
++
++void OnRemove(void*, IOReturn, void*, IOHIDDeviceRef dev) {
++    IOHIDDeviceUnscheduleFromRunLoop(dev, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
++    IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone);
++    const int n = g_devices.fetch_sub(1) - 1;
++    if (n <= 0) {
++        g_have.store(false, std::memory_order_release);
++    }
++    LogInfo("device removed");
++}
++
++CFNumberRef MakeNum(int v) {
++    return CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &v);
++}
++
++void ThreadMain() {
++    IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
++    if (mgr == nullptr) {
++        LogWarn("IOHIDManagerCreate failed");
++        g_running.store(false);
++        return;
++    }
++    CFNumberRef vid = MakeNum(0x057e);
++    CFNumberRef pid = MakeNum(0x2009);
++    const void* keys[2] = {CFSTR(kIOHIDVendorIDKey), CFSTR(kIOHIDProductIDKey)};
++    const void* vals[2] = {vid, pid};
++    CFDictionaryRef match =
++        CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks,
++                           &kCFTypeDictionaryValueCallBacks);
++    IOHIDManagerSetDeviceMatching(mgr, match);
++    CFRelease(match);
++    CFRelease(vid);
++    CFRelease(pid);
++    IOHIDManagerRegisterDeviceMatchingCallback(mgr, OnMatch, nullptr);
++    IOHIDManagerRegisterDeviceRemovalCallback(mgr, OnRemove, nullptr);
++    IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
++    g_loop.store(CFRunLoopGetCurrent(), std::memory_order_release);
++    if (!g_running.load()) {
++        g_loop.store(nullptr);
++    } else {
++        CFRunLoopRun();
++    }
++    g_loop.store(nullptr, std::memory_order_release);
++    IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
++    IOHIDManagerRegisterDeviceMatchingCallback(mgr, nullptr, nullptr);
++    IOHIDManagerRegisterDeviceRemovalCallback(mgr, nullptr, nullptr);
++    IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
++    CFRelease(mgr);
++    g_have.store(false);
++    g_devices.store(0);
++}
++
++} // namespace
++
++void Start() {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (!g_env_checked.exchange(true)) {
++        const char* e = std::getenv("SHADPS4_RAW_SWITCH_STICKS");
++        if (e != nullptr && std::strcmp(e, "0") == 0) {
++            g_env_enabled.store(false);
++            LogInfo("disabled by SHADPS4_RAW_SWITCH_STICKS=0");
++        }
++    }
++    if (!g_env_enabled.load() || g_running.load()) {
++        return;
++    }
++    g_running.store(true);
++    g_have.store(false);
++    g_thread = new std::thread(ThreadMain);
++}
++
++void Stop() {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (g_thread == nullptr) {
++        g_running.store(false);
++        return;
++    }
++    g_running.store(false);
++    bool stopped = false;
++    for (int i = 0; i < 200; ++i) {
++        CFRunLoopRef loop = g_loop.load(std::memory_order_acquire);
++        if (loop != nullptr) {
++            CFRunLoopStop(loop);
++            stopped = true;
++            break;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++    if (stopped) {
++        g_thread->join();
++    } else {
++        g_thread->detach();
++    }
++    delete g_thread;
++    g_thread = nullptr;
++    g_have.store(false);
++}
++
++Sample Get() {
++    Sample s{false, 128, 128, 128, 128};
++    if (!g_running.load(std::memory_order_acquire) || !g_have.load(std::memory_order_acquire)) {
++        return s;
++    }
++    const std::uint64_t last = g_last_ns.load(std::memory_order_acquire);
++    const std::uint64_t now = NowNs();
++    if (now < last || now - last > ActiveWindowNs) {
++        return s;
++    }
++    const std::uint32_t p = g_packed.load(std::memory_order_relaxed);
++    s.active = true;
++    s.lx = p & 0xFF;
++    s.ly = (p >> 8) & 0xFF;
++    s.rx = (p >> 16) & 0xFF;
++    s.ry = (p >> 24) & 0xFF;
++    return s;
++}
++
++#else
++
++void Start() {}
++void Stop() {}
++Sample Get() {
++    return Sample{false, 128, 128, 128, 128};
++}
++
++#endif
++
++} // namespace Input::SwitchRawSticks
+diff --git a/src/input/switch_raw_sticks.h b/src/input/switch_raw_sticks.h
+new file mode 100644
+index 00000000..a0e3ace5
+--- /dev/null
++++ b/src/input/switch_raw_sticks.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <cstdint>
++
++namespace Input::SwitchRawSticks {
++
++struct Sample {
++    bool active;
++    std::uint8_t lx, ly, rx, ry;
++};
++
++std::uint8_t MapAxis(std::uint16_t raw, bool invert);
++void Start();
++void Stop();
++Sample Get();
++
++} // namespace Input::SwitchRawSticks
+-- 
+2.54.0 (Apple Git-157)
+
