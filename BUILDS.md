@@ -37,7 +37,7 @@ Picture: `gfx12-run2-game.png` shows a thin dark horizontal line across the open
 | run | `SDL_JOYSTICK_HIDAPI_SWITCH` | pad device log lines | fps |
 |---|---|---|---|
 | `logs/agent-runs/20261204-112416-walk14` | unset | 874 in 135 s, joystick ids up to 303, phantom "Nintendo Switch Pro Controller" with zero GUID | 5–18 throughout, window capture failed |
-| `logs/agent-runs/20261204-112637-walk14-noswitch` (folder name: see logs) | 0 | 2 | title 60, gameplay 23–37 |
+| `logs/agent-runs/20261204-112641-walk14-noswitch` | 0 | 2 | title 60, gameplay 23–37 |
 
 The launchers now default `SDL_JOYSTICK_HIDAPI_SWITCH=0`. macOS reported 0 attach events in both runs, so this storm is inside SDL.
 
