@@ -11,6 +11,7 @@ Checksums are the first 12 hex chars of `shasum -a 256` (measured 2026-12-03). E
 | build-gfx14 | `re4-gfx14` (af4737f0) = gfx13 + autopress extension (patch gfx14-autopress.patch; test tooling) | `kk-gfx12` (files copied from build-gfx13) | config/build-gfx14.json | 70ae110f9c7c | a49ca12a898c | best so far: real-gameplay run 2026-12-04 11:29 (walking script): title 60 fps, gameplay median 31.5 fps, min 0, 4 s below 5 fps, 0 crash reports; Step 5 checks and user play not done |
 | build-gfx15 | `re4-macos-work` = `re4-gfx14` + pad stick tracing (patch gfx15-pad-trace.patch; diagnostic, no tag) | `kk-gfx12` (files copied from build-gfx14) | config/build-gfx15.json | 093376defaf1 | a49ca12a898c | diagnostic for the dead left stick; ran 50 s without a crash 2026-12-04 11:40 |
 | build-gfx16 | `re4-macos-work` fec4969a = gfx15 + `SHADPS4_DBG_HASHLOG` diagnostic (patch gfx16-hashlog.patch; no tag) | `kk-gfx12` (files copied from build-gfx15) | config/build-gfx16.json | not recorded | a49ca12a898c | diagnostic; ran 154 s without a crash 2026-12-04 11:53 |
+| build-gfx17 | `re4-gfx17` (dcbfa367) = gfx16 + keep GPU-dirty hash on GPU-only refresh (patch gfx17-keep-gpu-hash.patch) | `kk-gfx12` (files copied from build-gfx16) | config/build-gfx17.json | 68c60f102410 | a49ca12a898c | best so far: gameplay median 36.0 and 43.0 fps against 31.0 and 23.0 for build-gfx16 (walking script, scenes not identical); checker run 222211 checks, 0 mismatches; Step 5 checks and user play not done |
 | build-gfx12-cpu | no tag (patch gfx12-cpu.patch, frame time; HANDOFF names commit 068be166 for it) | `kk-gfx11` (same dylib hash as build-gfx11) | config/default.json | 66dea31bed90 | f87410972c5f | bisect build, not verified |
 | build-gfx12-drv | `re4-gfx11` (same shadps4 hash as build-gfx11) | `kk-gfx12` (same dylib hash as build-gfx12) | config/default.json | 582e1a117982 | a49ca12a898c | bisect build, not verified |
 | build-gfx12-gfx2 | no tag (colour fix; HANDOFF names commit 4deec4cd; patch file gfx12-gfx.patch) | `kk-gfx11` (same dylib hash as build-gfx11) | config/default.json | 5a0f19c9b1b6 | f87410972c5f | bisect build, not verified |
@@ -34,6 +35,16 @@ Settings snapshots: only `build-gfx11.json`, `build-gfx12.json` and `build-gfx12
 | gfx12-run2 | build-gfx12 (run ended with status `timeout`, reason not checked) | 27 | 60.0 | 34.5 | 33 | 0 | 2 | 49/59 |
 
 Picture: `gfx12-run2-game.png` shows a thin dark horizontal line across the open case that `gfx11-run2-game.png` does not; not investigated.
+
+## Hash fix measurement (2026-12-04, `logs/scene-20261204/table.tsv`, walking script, `SHADPS4_DBG_FPS=2`)
+| run | build | gameplay fps median | min | s below 5 | HashImg ms/frame | BindBuffers ms/frame | Draw ms/frame |
+|---|---|---|---|---|---|---|---|
+| gfx16-h-a | build-gfx16 | 31.0 | 12 | 0 | 2.99 | 8.39 | 22.44 |
+| gfx17-h-a | build-gfx17 | 36.0 | 3 | 1 | 0.01 | 5.07 | 20.96 |
+| gfx16-h-b | build-gfx16 | 23.0 | 15 | 0 | 7.78 | 12.93 | 23.44 |
+| gfx17-h-b | build-gfx17 | 43.0 | 22 | 0 | 0.02 | 4.45 | 17.19 |
+
+Title 60.0 fps in all four. The runs did not land on identical scenes (one gfx17 screenshot is the pause menu), so the fps gain is indicative. Checker run `logs/agent-runs/20261204-115830-hashcheck17` (`SHADPS4_DBG_HASHCHECK=1`, 245 s): 222211 checks, 0 mismatches.
 
 ## Pad in "Pro Controller" mode (2026-12-04, build-gfx14, `SHADPS4_DBG_PAD=1`)
 | run | `SDL_JOYSTICK_HIDAPI_SWITCH` | pad device log lines | fps |

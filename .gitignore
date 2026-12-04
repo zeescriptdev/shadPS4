@@ -8,3 +8,4 @@ tools/.wid
 *.dSYM/
 .DS_Store
 __pycache__/
+tools/padraw
