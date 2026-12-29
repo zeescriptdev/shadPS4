@@ -39,7 +39,7 @@ public:
 
     bool IsPhi() const noexcept;
     IR::Type Type() const noexcept;
-    u64 Hash() const noexcept;
+    u64 Hash() const;
 
     inline bool IsEmpty() const noexcept {
         return type == Type::Void;

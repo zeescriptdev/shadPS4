@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <utility>
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
+#include "common/dbg_watchdog.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/error.h"
@@ -39,7 +42,7 @@ namespace VideoCore {
 
 struct PageManager::Impl {
     struct PageState {
-        u8 num_write_watchers;
+        u16 num_write_watchers;
         u8 num_read_watchers;
 
         Core::MemoryPermission WritePerm() const noexcept {
@@ -57,7 +60,7 @@ struct PageManager::Impl {
         }
 
         template <bool is_read>
-        u8 GetPage() const {
+        u16 GetPage() const {
             if constexpr (is_read) {
                 return num_read_watchers;
             } else {
@@ -65,22 +68,44 @@ struct PageManager::Impl {
             }
         }
 
-        constexpr Core::MemoryPermission Update(PageOp write_op, bool update_write = true,
-                                                PageOp read_op = PageOp::None,
-                                                bool update_read = false) {
+        Core::MemoryPermission Update(PageOp write_op, bool update_write = true,
+                                      PageOp read_op = PageOp::None, bool update_read = false,
+                                      u64 page = 0) {
+            static std::atomic<u32> overflow_logged{0};
+            static std::atomic<u32> underflow_logged{0};
             if (update_read) {
                 if (read_op == PageOp::Track) {
                     ASSERT_MSG(num_read_watchers == 0, "Too many watchers");
-                } else if (read_op == PageOp::Untrack) {
-                    ASSERT_MSG(num_read_watchers > 0, "Not enough watchers");
+                } else if (read_op == PageOp::Untrack && num_read_watchers == 0) {
+                    if (underflow_logged.fetch_add(1) == 0) {
+                        LOG_WARNING(Render, "PageWatch: read watchers underflow page={:#x}",
+                                    page << PM_PAGE_BITS);
+                    }
+                    read_op = PageOp::None;
                 }
                 num_read_watchers += std::to_underlying(read_op);
             }
             if (update_write) {
                 if (write_op == PageOp::Track) {
-                    ASSERT_MSG(num_write_watchers < 255, "Too many watchers");
-                } else if (write_op == PageOp::Untrack) {
-                    ASSERT_MSG(num_write_watchers > 0, "Not enough watchers");
+                    if (num_write_watchers == 0xFFFF) {
+                        if (overflow_logged.fetch_add(1) == 0) {
+                            LOG_WARNING(Render,
+                                        "PageWatch: write watchers overflow page={:#x} count={}",
+                                        page << PM_PAGE_BITS, num_write_watchers);
+                        }
+                        write_op = PageOp::None;
+                    } else if (num_write_watchers == 0xFF &&
+                               overflow_logged.fetch_add(1) == 0) {
+                        LOG_WARNING(Render,
+                                    "PageWatch: write watchers overflow page={:#x} count={}",
+                                    page << PM_PAGE_BITS, num_write_watchers);
+                    }
+                } else if (write_op == PageOp::Untrack && num_write_watchers == 0) {
+                    if (underflow_logged.fetch_add(1) == 0) {
+                        LOG_WARNING(Render, "PageWatch: write watchers underflow page={:#x}",
+                                    page << PM_PAGE_BITS);
+                    }
+                    write_op = PageOp::None;
                 }
                 num_write_watchers += std::to_underlying(write_op);
             }
@@ -117,11 +142,13 @@ struct PageManager::Impl {
         end = std::min(end, VAddr{1} << ADDRESS_BITS) - 1;
         const size_t start_page = begin >> PM_PAGE_BITS;
         const size_t end_page = end >> PM_PAGE_BITS;
+        std::scoped_lock ensure_lock{ensure_mutex};
         cached_pages.reserve(start_page, end_page);
         locks.reserve(start_page, end_page);
     }
 
     void UpdatePageWatchers(VAddr addr, u64 size, PageOp write_op) {
+        DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "pages:enter");
         const u64 page_start = addr >> PM_PAGE_BITS;
         const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
 
@@ -162,7 +189,7 @@ struct PageManager::Impl {
             }
 
             // Apply the change to the page state
-            const auto new_perms = state->Update(write_op);
+            const auto new_perms = state->Update(write_op, true, PageOp::None, false, page);
             if (new_perms != perms) [[unlikely]] {
                 // If the protection changed add pending (un)protect action
                 release_pending();
@@ -229,7 +256,8 @@ struct PageManager::Impl {
             // Apply the change to the page state
             const bool update_write = write_op != PageOp::None && write_mask.GetPage(page);
             const bool update_read = read_op != PageOp::None && read_mask.GetPage(page);
-            const auto new_perms = state->Update(write_op, update_write, read_op, update_read);
+            const auto new_perms = state->Update(write_op, update_write, read_op, update_read,
+                                                  base_page + page);
 
             if (new_perms != perms) [[unlikely]] {
                 // If the protection changed add pending (un)protect action
@@ -269,6 +297,7 @@ struct PageManager::Impl {
         static constexpr size_t PAGE_BITS = PM_PAGE_BITS;
         static constexpr bool NULL_CHECK = false;
     };
+    std::mutex ensure_mutex;
     Common::MultiLevelPageTable<PageTraits> cached_pages;
     struct MutexTraits {
 #ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP

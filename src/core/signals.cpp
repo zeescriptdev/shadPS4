@@ -19,6 +19,7 @@ static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 #else
 #include <csignal>
 #include <pthread.h>
+#include <unistd.h>
 #ifdef ARCH_X86_64
 #include <Zydis/Formatter.h>
 #endif
@@ -247,6 +248,14 @@ static s32 NativeSiCodeToGuest(s32 sig, s32 code) {
     }
 }
 
+[[noreturn]] static void FatalUnhandledSignal(int sig, void* code_address) {
+    LOG_CRITICAL(Debug, "Unreachable code!\nUnhandled signal {} at code address {}", sig,
+                 fmt::ptr(code_address));
+    Common::Log::Flush();
+    signal(sig, SIG_DFL);
+    _exit(134);
+}
+
 void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
     using namespace Libraries::Kernel;
     auto* thread = g_curthread;
@@ -296,7 +305,7 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
             return;
         }
 
-        UNREACHABLE_MSG("Unhandled signal {} at code address {}", sig, fmt::ptr(code_address));
+        FatalUnhandledSignal(sig, code_address);
     }
     case SIGSLEEP: {
         if (thread) {
@@ -319,7 +328,7 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
         }
         break;
     default:
-        UNREACHABLE_MSG("Unhandled signal {} at code address {}", sig, fmt::ptr(code_address));
+        FatalUnhandledSignal(sig, code_address);
     }
 }
 

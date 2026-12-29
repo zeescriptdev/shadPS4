@@ -1,20 +1,28 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <magic_enum/magic_enum.hpp>
 
 #include "common/assert.h"
 #include "common/func_traits.h"
+#include "common/logging/log.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/basic_block.h"
+#include "shader_recompiler/ir/loop_bounds.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/runtime_info.h"
 
@@ -157,8 +165,63 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
     }
 }
 
+std::vector<IR::LoopInfo> AnalyzeGuardedLoops(const IR::Program& program) {
+    static const bool describe = std::getenv("SHADPS4_LOOP_GUARD_LOG") != nullptr;
+    if (LoopBudget() == 0) {
+        return {};
+    }
+    auto loops = IR::AnalyzeLoops(program, describe);
+    if (describe) {
+        for (size_t i = 0; i < loops.size(); ++i) {
+            LOG_WARNING(Render_Recompiler, "LoopGuard: {}_{:#018x} loop={} bounded={} barrier={}{}",
+                        program.info.hw_stage, program.info.pgm_hash, i, loops[i].bounded,
+                        loops[i].has_barrier, loops[i].exits);
+        }
+    }
+    return loops;
+}
+
+void DeclareLoopCounters(EmitContext& ctx, const IR::Program& program,
+                         const std::vector<IR::LoopInfo>& loops,
+                         std::unordered_map<const IR::Block*, Id>& loop_counters) {
+    std::optional<Id> invocation_counter;
+    std::optional<Id> barrier_counter;
+    size_t index = 0;
+    for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+        if (node.type != IR::AbstractSyntaxNode::Type::Loop || index >= loops.size()) {
+            continue;
+        }
+        const IR::LoopInfo& loop = loops[index++];
+        if (loop.bounded) {
+            continue;
+        }
+        auto& counter = loop.has_barrier ? barrier_counter : invocation_counter;
+        if (!counter) {
+            const Id ptr_type{ctx.TypePointer(spv::StorageClass::Function, ctx.U32[1])};
+            counter = ctx.AddLocalVariable(ptr_type, spv::StorageClass::Function, ctx.ConstU32(0u));
+        }
+        loop_counters.emplace(node.data.loop.merge, *counter);
+    }
+    if (loop_counters.empty()) {
+        return;
+    }
+    static std::atomic<u64> guarded_shaders{0};
+    static std::atomic<u64> guarded_loops{0};
+    const u64 total_shaders = guarded_shaders.fetch_add(1) + 1;
+    const u64 total_loops = guarded_loops.fetch_add(loop_counters.size()) + loop_counters.size();
+    LOG_WARNING(Render_Recompiler,
+                "LoopGuard: shader {}_{:#018x} loops={} guarded={} barrier_loops={} limit={} "
+                "(total shaders={} loops={})",
+                program.info.hw_stage, program.info.pgm_hash, loops.size(), loop_counters.size(),
+                std::ranges::count_if(loops, &IR::LoopInfo::has_barrier), LoopBudget(),
+                total_shaders, total_loops);
+}
+
 void Traverse(EmitContext& ctx, const IR::Program& program) {
     IR::Block* current_block{};
+    std::vector<IR::LoopInfo> loops = AnalyzeGuardedLoops(program);
+    std::unordered_map<const IR::Block*, Id> loop_counters;
+    bool counters_declared = false;
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Block: {
@@ -168,6 +231,10 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
+            if (!counters_declared) {
+                counters_declared = true;
+                DeclareLoopCounters(ctx, program, loops, loop_counters);
+            }
             for (IR::Inst& inst : node.data.block->Instructions()) {
                 EmitInst(ctx, &inst);
             }
@@ -203,6 +270,14 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             break;
         case IR::AbstractSyntaxNode::Type::Repeat: {
             Id cond{ctx.Def(node.data.repeat.cond)};
+            const auto counter_it = loop_counters.find(node.data.repeat.merge);
+            if (counter_it != loop_counters.end()) {
+                const Id count{ctx.OpLoad(ctx.U32[1], counter_it->second)};
+                const Id next{ctx.OpIAdd(ctx.U32[1], count, ctx.ConstU32(1u))};
+                ctx.OpStore(counter_it->second, next);
+                const Id below{ctx.OpULessThan(ctx.U1[1], next, ctx.ConstU32(LoopBudget()))};
+                cond = ctx.OpLogicalAnd(ctx.U1[1], cond, below);
+            }
             const Id loop_header_label{node.data.repeat.loop_header->Definition<Id>()};
             const Id merge_label{node.data.repeat.merge->Definition<Id>()};
             ctx.OpBranchConditional(cond, loop_header_label, merge_label);
@@ -669,6 +744,35 @@ void PatchPhiNodes(const IR::Program& program, EmitContext& ctx) {
     });
 }
 } // Anonymous namespace
+
+static u32 ParseLoopEnv(const char* name, u32 default_value) {
+    u32 value = default_value;
+    const char* env = std::getenv(name);
+    if (env && *env) {
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(env, &end, 10);
+        if (end != env && *end == '\0' && parsed <= 0xFFFFFFFFull) {
+            value = static_cast<u32>(parsed);
+        } else {
+            LOG_WARNING(Render_Recompiler, "LoopGuard: invalid {}, using {}", name, default_value);
+        }
+    }
+    return value;
+}
+
+u32 LoopBudget() {
+    static const u32 budget = [] {
+        const u32 value = ParseLoopEnv("SHADPS4_LOOP_BUDGET", 65536u);
+        LOG_WARNING(Render_Recompiler, "LoopGuard: limit={} (iterations of unproven loops per invocation)",
+                    value);
+        return value;
+    }();
+    return budget;
+}
+
+std::string LoopKeySuffix() {
+    return fmt::format("_lg{}", LoopBudget());
+}
 
 std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
                            const IR::Program& program, Bindings& binding) {

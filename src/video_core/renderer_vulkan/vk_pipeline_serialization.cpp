@@ -1,9 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <chrono>
+#include <mutex>
+#include <unordered_set>
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
@@ -13,16 +18,24 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 27u;
+static constexpr u32 ShaderBinaryVersion = 28u;
 static constexpr u32 ShaderMetaVersion = 9u;
 static constexpr u32 PipelineKeyVersion = 5u;
 } // namespace Serialization
 
 namespace Vulkan {
 
+static std::mutex gap_mutex;
+static std::unordered_set<u64> gap_hashes;
+
+static bool IsGapShader(u64 perm_hash) {
+    std::scoped_lock lock{gap_mutex};
+    return gap_hashes.contains(perm_hash);
+}
+
 void RegisterPipelineData(const ComputePipelineKey& key,
                           ComputePipeline::SerializationSupport& sdata) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened() || IsGapShader(key.value)) {
         return;
     }
 
@@ -41,7 +54,8 @@ void RegisterPipelineData(const ComputePipelineKey& key,
 
 void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
                           GraphicsPipeline::SerializationSupport& sdata) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened() ||
+        std::ranges::any_of(key.stage_hashes, [](const auto& h) { return IsGapShader(h); })) {
         return;
     }
 
@@ -62,6 +76,11 @@ void RegisterShaderMeta(const Shader::Info& info,
                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                         const Shader::StageSpecialization& spec, size_t perm_hash,
                         size_t perm_idx) {
+    if (info.translation_failed) {
+        std::scoped_lock lock{gap_mutex};
+        gap_hashes.insert(perm_hash);
+        return;
+    }
     if (!Storage::DataBase::Instance().IsOpened()) {
         return;
     }
@@ -82,14 +101,20 @@ void RegisterShaderMeta(const Shader::Info& info,
                                        fmt::format("{:#018x}", perm_hash), ar.TakeOff());
 }
 
+static std::string ShaderBinaryKey(u64 pgm_hash, size_t perm_idx) {
+    return fmt::format("{:#018x}_{}{}{}{}", pgm_hash, perm_idx,
+                       Shader::Backend::SPIRV::LoopKeySuffix(),
+                       Shader::Optimization::WaveReduceEnabled() ? "_wr1" : "",
+                       Shader::Optimization::Wave64LockstepEnabled() ? "_wl1" : "");
+}
+
 void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
     if (!Storage::DataBase::Instance().IsOpened()) {
         return;
     }
 
     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderBinary,
-                                       fmt::format("{:#018x}_{}", pgm_hash, perm_idx),
-                                       std::move(spv));
+                                       ShaderBinaryKey(pgm_hash, perm_idx), std::move(spv));
 }
 
 bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
@@ -257,8 +282,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     std::vector<u32> spv{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
-                                       fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
-                                       spv);
+                                       ShaderBinaryKey(program->info.pgm_hash, perm_idx), spv);
     if (spv.empty()) {
         return false;
     }

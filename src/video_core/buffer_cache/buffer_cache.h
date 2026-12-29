@@ -4,6 +4,9 @@
 #pragma once
 
 #include <deque>
+#include <span>
+#include <unordered_set>
+#include <vector>
 #include <boost/container/small_vector.hpp>
 
 #include "common/enum.h"
@@ -48,9 +51,9 @@ DECLARE_ENUM_FLAG_OPERATORS(ObtainBufferFlags)
 
 class BufferCache {
     static constexpr u64 ADDRESS_SPACE_BITS = 40;
-    static constexpr u64 ARENA_PAGE_BITS = 32;
-    static constexpr u64 ARENA_PAGE_SIZE = u64{1} << ARENA_PAGE_BITS;
-    static constexpr u64 NUM_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - ARENA_PAGE_BITS);
+    static constexpr u64 DEFAULT_ARENA_PAGE_BITS = 28;
+    static constexpr u64 MIN_ARENA_PAGE_BITS = 20;
+    static constexpr u64 MAX_ARENA_PAGE_BITS = 32;
     static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
     static constexpr u64 STREAM_THRESHOLD = 16_KB;
 
@@ -126,6 +129,10 @@ public:
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
 
+    void ResolveRetiredWrite(const Buffer* buffer, u64 offset, u64 size);
+
+    void ReleaseRetiredArenas();
+
 private:
     struct ArenaBinds {
         const Buffer* arena;
@@ -143,6 +150,12 @@ private:
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
+
+    Buffer* CreateArena(VAddr cpu_addr, u64 size);
+
+    void MigrateArenaContents(Buffer* new_arena, std::span<Buffer* const> old_arenas);
+
+    void ReleaseArena(Buffer* arena);
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool async);
 
@@ -169,8 +182,10 @@ private:
     std::unique_ptr<Buffer> bda_pagetable_buffer;
     bool fault_process_pending{};
 
-    std::array<const Buffer*, NUM_ARENA_PAGES> address_space{};
+    std::vector<Buffer*> address_space;
     std::deque<Buffer> arenas;
+    std::unordered_set<const Buffer*> retired_arenas;
+    std::vector<Buffer*> pending_release;
     std::vector<ArenaBinds> pending_binds;
     Vulkan::Semaphore memory_semaphore;
 
@@ -186,6 +201,9 @@ private:
     };
     IntervalList<Backing> resident_ranges;
 
+    u64 arena_page_bits{};
+    u64 arena_page_size{};
+    u64 num_arena_pages{};
     u32 arena_memory_type_index{};
     u32 block_size{};
     u32 block_shift{};

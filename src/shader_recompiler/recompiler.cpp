@@ -49,7 +49,11 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         program.blocks.push_back(ir_block);
     }
     translator.EmitPrologue(program.blocks.front());
-    ASSERT_MSG(!program.info.translation_failed, "Shader translation has failed");
+    if (program.info.translation_failed && Gcn::GetShaderGapMode() == Gcn::ShaderGapMode::Skip) {
+        throw Common::AssertError{"untranslated instruction"};
+    }
+    ASSERT_MSG(!program.info.translation_failed || Gcn::ShaderGapContinue(),
+               "Shader translation has failed");
     for (auto& block : cfg) {
         auto* ir_block = block.ir_block;
         if (block.branch_true) {
@@ -353,6 +357,8 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
                     u32(flags.linear_sample_ena), u32(flags.linear_center_ena),
                     u32(flags.linear_centroid_ena));
     }
+    Shader::Optimization::WaveReducePass(program);
+    Shader::Optimization::Wave64LockstepPass(program, pools, runtime_info, profile);
     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
     Shader::Optimization::LowerHardwareIntrinsics(program);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);

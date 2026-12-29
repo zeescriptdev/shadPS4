@@ -84,6 +84,8 @@ public:
 
     void FlushBarriers();
 
+    void AddComputeWriteDependency();
+
 private:
     void MakeCurrent(const VideoCore::Buffer* handle);
 

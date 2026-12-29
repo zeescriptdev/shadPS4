@@ -3,9 +3,36 @@
 
 #pragma once
 
+#include <cstdlib>
+#include <string_view>
 #include "shader_recompiler/frontend/instruction.h"
 
 namespace Shader::Gcn {
+
+enum class ShaderGapMode : u32 {
+    Skip,
+    Run,
+    Abort,
+};
+
+inline ShaderGapMode GetShaderGapMode() {
+    static const ShaderGapMode value = [] {
+        const char* env = std::getenv("SHADPS4_SHADER_GAP");
+        const std::string_view mode{env ? env : ""};
+        if (mode == "abort") {
+            return ShaderGapMode::Abort;
+        }
+        if (mode == "run") {
+            return ShaderGapMode::Run;
+        }
+        return ShaderGapMode::Skip;
+    }();
+    return value;
+}
+
+inline bool ShaderGapContinue() {
+    return GetShaderGapMode() != ShaderGapMode::Abort;
+}
 
 struct InstFormat {
     InstClass inst_class = InstClass::Undefined;

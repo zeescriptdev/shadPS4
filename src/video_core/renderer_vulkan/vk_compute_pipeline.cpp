@@ -178,7 +178,8 @@ bool ComputePipeline::Resolve() {
     slot.reset();
     resolved = true;
     if (!failed) {
-        SetObjectName(instance.GetDevice(), *pipeline, "Compute Pipeline (preloaded)");
+        SetObjectName(instance.GetDevice(), *pipeline, "Compute Pipeline (preloaded) {}",
+                      GetDebugString());
     }
     return !failed;
 }

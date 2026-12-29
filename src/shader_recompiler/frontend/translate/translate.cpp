@@ -17,7 +17,12 @@
 #include "video_core/amdgpu/resource.h"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <mutex>
 #include <numbers>
+#include <set>
 #include <magic_enum/magic_enum.hpp>
 
 namespace Shader::Gcn {
@@ -356,6 +361,59 @@ IR::VectorReg Translator::GetScratchVgpr(u32 offset) {
     return it->second;
 }
 
+IR::U32 Translator::GetSpecialSrcU32(OperandField field) {
+    switch (field) {
+    case OperandField::VccLo:
+        return ir.GetVccLo();
+    case OperandField::VccHi:
+        return ir.GetVccHi();
+    case OperandField::M0:
+        return ir.GetM0();
+    case OperandField::Scc:
+        return IR::U32{ir.Select(ir.GetScc(), ir.Imm32(1u), ir.Imm32(0u))};
+    case OperandField::ExecLo:
+        return IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(ir.Ballot(ir.GetExec())), 0)};
+    case OperandField::ExecHi:
+        return IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(ir.Ballot(ir.GetExec())), 1)};
+    default:
+        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(field));
+    }
+}
+
+IR::U32 Translator::ApplySrcSelect(const InstOperand& operand, const IR::U32& value) {
+    const bool sext = operand.input_modifier.sext;
+    switch (operand.sdwa_sel) {
+    case SdwaSelector::Byte0:
+    case SdwaSelector::Byte1:
+    case SdwaSelector::Byte2:
+    case SdwaSelector::Byte3:
+        return ir.BitFieldExtract(value, ir.Imm32(u32(operand.sdwa_sel) * 8), ir.Imm32(8), sext);
+    case SdwaSelector::Word0:
+        return ir.BitFieldExtract(value, ir.Imm32(0), ir.Imm32(16), sext);
+    case SdwaSelector::Word1:
+        return ir.BitFieldExtract(value, ir.Imm32(16), ir.Imm32(16), sext);
+    default:
+        return value;
+    }
+}
+
+IR::U32 Translator::ReadSrcRegister(const InstOperand& operand) {
+    IR::U32 value = operand.field == OperandField::ScalarGPR
+                        ? ir.GetScalarReg<IR::U32>(IR::ScalarReg(operand.code))
+                        : ir.GetVectorReg<IR::U32>(IR::VectorReg(operand.code));
+    if (operand.dpp) {
+        const u32 ctrl = u32(operand.dpp->op) & 0x1F0u | operand.dpp->value;
+        const bool mirror = operand.dpp->op == DppCtrl::DppRowMirror ||
+                            operand.dpp->op == DppCtrl::DppRowHalfMirror;
+        value = ir.DppShuffle(value, mirror ? u32(operand.dpp->op) : ctrl, ir.GetExec());
+    }
+    return ApplySrcSelect(operand, value);
+}
+
+static bool HasSrcSelect(const InstOperand& operand) {
+    return u32(operand.sdwa_sel) < u32(SdwaSelector::Dword);
+}
+
 template <typename T>
 T Translator::GetSrc(const InstOperand& operand) {
     constexpr bool is_float = std::is_same_v<T, IR::F32>;
@@ -368,12 +426,28 @@ T Translator::GetSrc(const InstOperand& operand) {
         }
     };
 
+    const auto to_type = [&](const IR::U32& raw) -> T {
+        if constexpr (is_float) {
+            return ir.BitCast<IR::F32>(raw);
+        } else {
+            return raw;
+        }
+    };
+
     T value{};
     switch (operand.field) {
     case OperandField::ScalarGPR:
+        if (HasSrcSelect(operand)) {
+            value = to_type(ReadSrcRegister(operand));
+            break;
+        }
         value = ir.GetScalarReg<T>(IR::ScalarReg(operand.code));
         break;
     case OperandField::VectorGPR:
+        if (operand.dpp || HasSrcSelect(operand)) {
+            value = to_type(ReadSrcRegister(operand));
+            break;
+        }
         value = ir.GetVectorReg<T>(IR::VectorReg(operand.code));
         break;
     case OperandField::ConstZero:
@@ -442,9 +516,9 @@ T Translator::GetSrc(const InstOperand& operand) {
         break;
     case OperandField::Scc:
         if constexpr (is_float) {
-            UNREACHABLE();
+            value = ir.BitCast<IR::F32>(GetSpecialSrcU32(operand.field));
         } else {
-            value = IR::U32{ir.Select(ir.GetScc(), ir.Imm32(1u), ir.Imm32(0u))};
+            value = GetSpecialSrcU32(operand.field);
         }
         break;
     case OperandField::ExecLo:
@@ -465,6 +539,16 @@ T Translator::GetSrc(const InstOperand& operand) {
         break;
     default:
         UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+    }
+
+    const bool is_register =
+        operand.field == OperandField::ScalarGPR || operand.field == OperandField::VectorGPR;
+    if (!is_register && HasSrcSelect(operand)) {
+        if constexpr (is_float) {
+            value = to_type(ApplySrcSelect(operand, ir.BitCast<IR::U32>(value)));
+        } else {
+            value = ApplySrcSelect(operand, value);
+        }
     }
 
     if constexpr (is_float) {
@@ -488,6 +572,20 @@ T Translator::GetSrc(const InstOperand& operand) {
 template IR::U32 Translator::GetSrc<IR::U32>(const InstOperand&);
 template IR::F32 Translator::GetSrc<IR::F32>(const InstOperand&);
 
+static float HalfToFloat(u32 bits) {
+    const u32 exponent = (bits >> 10) & 0x1F;
+    const u32 mantissa = bits & 0x3FF;
+    float magnitude{};
+    if (exponent == 0x1F) {
+        magnitude = std::bit_cast<float>(0x7F800000u | (mantissa << 13));
+    } else if (exponent == 0) {
+        magnitude = std::ldexp(static_cast<float>(mantissa), -24);
+    } else {
+        magnitude = std::bit_cast<float>(((exponent + 112) << 23) | (mantissa << 13));
+    }
+    return (bits & 0x8000) != 0 ? -magnitude : magnitude;
+}
+
 template <typename T, bool is_signed>
 T Translator::GetSrc16(const InstOperand& operand) {
     constexpr bool is_float = std::is_same_v<T, IR::F32>;
@@ -508,14 +606,6 @@ T Translator::GetSrc16(const InstOperand& operand) {
         }
     }();
 
-    const auto bitcast_to_u = [&](auto value) -> IR::U32 {
-        if constexpr (is_float) {
-            return ir.BitCast<IR::U32>(value);
-        } else {
-            return value;
-        }
-    };
-
     const auto cast = [&](auto value) -> T {
         if constexpr (is_float) {
             return value;
@@ -530,15 +620,15 @@ T Translator::GetSrc16(const InstOperand& operand) {
     T value{};
     switch (operand.field) {
     case OperandField::ScalarGPR: {
-        const auto f = ir.GetScalarReg<T>(IR::ScalarReg(operand.code));
+        const auto f = ReadSrcRegister(operand);
         value = cast(IR::F32{
-            ir.CompositeExtract(ir.Unpack2x16(number_format, bitcast_to_u(f)), op_sel ? 1 : 0)});
+            ir.CompositeExtract(ir.Unpack2x16(number_format, f), op_sel ? 1 : 0)});
         break;
     }
     case OperandField::VectorGPR: {
-        const auto v = ir.GetVectorReg<T>(IR::VectorReg(operand.code));
+        const auto v = ReadSrcRegister(operand);
         value = cast(IR::F32{
-            ir.CompositeExtract(ir.Unpack2x16(number_format, bitcast_to_u(v)), op_sel ? 1 : 0)});
+            ir.CompositeExtract(ir.Unpack2x16(number_format, v), op_sel ? 1 : 0)});
         break;
     }
     case OperandField::ConstZero:
@@ -551,7 +641,11 @@ T Translator::GetSrc16(const InstOperand& operand) {
         value = get_imm(-s32(operand.code) + SignedConstIntNegMin - 1);
         break;
     case OperandField::LiteralConst:
-        value = get_imm(operand.code);
+        if constexpr (is_float) {
+            value = get_imm(HalfToFloat(op_sel ? operand.code >> 16 : operand.code));
+        } else {
+            value = get_imm(operand.code);
+        }
         break;
     case OperandField::ConstFloatPos_1_0:
         value = get_imm(1.f);
@@ -581,21 +675,17 @@ T Translator::GetSrc16(const InstOperand& operand) {
         value = get_imm(static_cast<float>(1.0f / (2.0f * std::numbers::pi)));
         break;
     case OperandField::Sdwa:
-        LOG_ERROR(Render_Recompiler, "unhandled SDWA");
-        value = get_imm(0U);
-        break;
+        UNREACHABLE_MSG("unhandled SDWA");
     case OperandField::Dpp:
-        LOG_ERROR(Render_Recompiler, "unhandled DPP");
-        value = get_imm(0U);
-        break;
+        UNREACHABLE_MSG("unhandled DPP");
     case OperandField::VccLo:
-        if constexpr (is_float) {
-            value = IR::F32{
-                ir.CompositeExtract(ir.Unpack2x16(number_format, ir.GetVccLo()), op_sel ? 1 : 0)};
-        } else {
-            value = cast(IR::F32{ir.CompositeExtract(
-                ir.Unpack2x16(number_format, bitcast_to_u(ir.GetVccLo())), op_sel ? 1 : 0)});
-        }
+    case OperandField::VccHi:
+    case OperandField::M0:
+    case OperandField::Scc:
+    case OperandField::ExecLo:
+    case OperandField::ExecHi:
+        value = cast(IR::F32{ir.CompositeExtract(
+            ir.Unpack2x16(number_format, GetSpecialSrcU32(operand.field)), op_sel ? 1 : 0)});
         break;
     default:
         UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
@@ -695,27 +785,21 @@ IR::F32 Translator::GetSrcMix(const InstOperand& operand) {
     case OperandField::ConstFloatNeg_4_0:
         value = get_imm(-4.0f);
         break;
-    case OperandField::VccLo: {
+    case OperandField::VccLo:
+    case OperandField::VccHi:
+    case OperandField::M0:
+    case OperandField::Scc:
+    case OperandField::ExecLo:
+    case OperandField::ExecHi: {
+        const IR::U32 raw{GetSpecialSrcU32(operand.field)};
         if (!operand.op_sel.op_sel_hi) {
-            value = ir.BitCast<IR::F32>(ir.GetVccLo());
-        } else if (operand.op_sel.op_sel) {
-            value = IR::F32{
-                ir.CompositeExtract(ir.Unpack2x16(AmdGpu::NumberFormat::Float, ir.GetVccLo()), 1)};
+            value = ir.BitCast<IR::F32>(raw);
         } else {
-            value = IR::F32{
-                ir.CompositeExtract(ir.Unpack2x16(AmdGpu::NumberFormat::Float, ir.GetVccLo()), 0)};
+            value = IR::F32{ir.CompositeExtract(
+                ir.Unpack2x16(AmdGpu::NumberFormat::Float, raw), operand.op_sel.op_sel ? 1 : 0)};
         }
         break;
     }
-    case OperandField::VccHi:
-        UNREACHABLE();
-        break;
-    case OperandField::M0:
-        UNREACHABLE();
-        break;
-    case OperandField::Scc:
-        UNREACHABLE();
-        break;
     case OperandField::Inv2Pi:
         value = get_imm(static_cast<float>(1.0f / (2.0f * std::numbers::pi)));
         break;
@@ -815,7 +899,7 @@ T Translator::GetSrc64(const InstOperand& operand) {
         break;
     case OperandField::ExecLo:
         if constexpr (is_float) {
-            UNREACHABLE();
+            value = ir.PackDouble2x32(ir.UnpackUint2x32(ir.Ballot(ir.GetExec())));
         } else {
             value = ir.Ballot(ir.GetExec());
         }
@@ -917,7 +1001,13 @@ pk_type<T> Translator::GetSrcPk(const InstOperand& operand) {
         break;
     }
     case OperandField::LiteralConst: {
-        value = get_imm(operand.code);
+        if constexpr (is_float) {
+            const T lo = ir.Imm32(HalfToFloat(operand.code));
+            const T hi = ir.Imm32(HalfToFloat(operand.code >> 16));
+            value = {operand.op_sel.op_sel ? hi : lo, operand.op_sel.op_sel_hi ? hi : lo};
+        } else {
+            value = get_imm(operand.code);
+        }
         break;
     }
     case OperandField::ConstFloatPos_1_0: {
@@ -985,6 +1075,32 @@ template pk_type<IR::U32> Translator::GetSrcPk<IR::U32, true>(const InstOperand&
 template pk_type<IR::U32> Translator::GetSrcPk<IR::U32, false>(const InstOperand&);
 template pk_type<IR::F32> Translator::GetSrcPk<IR::F32, false>(const InstOperand&);
 
+namespace {
+
+bool StrictTranslate() {
+    static const bool strict = [] {
+        const char* v = std::getenv("SHADPS4_STRICT_TRANSLATE");
+        return v && v[0] == '1';
+    }();
+    return strict;
+}
+
+void ReportUnknownDst(Info& info, u32 field) {
+    static std::mutex mutex;
+    static std::set<std::pair<u64, u32>> seen;
+    if (StrictTranslate()) {
+        UNREACHABLE_MSG("Unknown field {}", field);
+    }
+    info.MarkSuspect(fmt::format("dropped write to dst field {}", field));
+    std::scoped_lock lock{mutex};
+    if (seen.emplace(info.pgm_hash, field).second) {
+        LOG_ERROR(Render_Recompiler, "Unknown dst field {} in shader {:#018x} stage {}, write dropped",
+                  field, info.pgm_hash, u32(info.sw_stage));
+    }
+}
+
+}
+
 void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
     IR::U32F32 result = value;
     if (value.Type() == IR::Type::F32) {
@@ -1011,8 +1127,19 @@ void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
         return ir.SetVccHi(result);
     case OperandField::M0:
         return ir.SetM0(result);
+    case OperandField::ExecLo:
+    case OperandField::ExecHi: {
+        const IR::U32 written = result.Type() == IR::Type::F32 ? ir.BitCast<IR::U32>(IR::F32{result})
+                                                              : IR::U32{result};
+        const IR::Value current = ir.UnpackUint2x32(ir.Ballot(ir.GetExec()));
+        const bool is_lo = operand.field == OperandField::ExecLo;
+        const IR::U32 lo = is_lo ? written : IR::U32{ir.CompositeExtract(current, 0)};
+        const IR::U32 hi = is_lo ? IR::U32{ir.CompositeExtract(current, 1)} : written;
+        return ir.SetExec(ir.InverseBallot(ir.PackUint2x32(ir.CompositeConstruct(lo, hi))));
+    }
     default:
-        UNREACHABLE_MSG("Unknown field {}", u32(operand.field));
+        ReportUnknownDst(info, u32(operand.field));
+        return;
     }
 }
 
@@ -1066,6 +1193,17 @@ void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value) {
         const auto new_dst =
             ir.BitFieldInsert(prev_dst, result_16, ir.Imm32(op_sel ? 16 : 0), ir.Imm32(16));
         return ir.SetVectorReg(IR::VectorReg(operand.code), new_dst);
+    }
+    case OperandField::VccLo:
+    case OperandField::VccHi:
+    case OperandField::M0:
+    case OperandField::ExecLo:
+    case OperandField::ExecHi: {
+        const auto prev_dst = GetSpecialSrcU32(operand.field);
+        const auto result_16 = cast(result);
+        const IR::U32 new_dst{
+            ir.BitFieldInsert(prev_dst, result_16, ir.Imm32(op_sel ? 16 : 0), ir.Imm32(16))};
+        return SetDst(operand, new_dst);
     }
     default:
         UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
@@ -1123,7 +1261,8 @@ void Translator::SetDst64(const InstOperand& operand, const IR::U64F64& value_ra
         ir.SetExec(ir.InverseBallot(value_untyped));
         break;
     default:
-        UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
+        ReportUnknownDst(info, u32(operand.field));
+        break;
     }
 }
 
@@ -1229,11 +1368,185 @@ void Translator::EmitFetch(const GcnInst& inst) {
     }
 }
 
+static std::string_view EncodingName(InstEncoding encoding) {
+    switch (encoding) {
+    case InstEncoding::SOP1:
+        return "SOP1";
+    case InstEncoding::SOPP:
+        return "SOPP";
+    case InstEncoding::SOPC:
+        return "SOPC";
+    case InstEncoding::VOP1:
+        return "VOP1";
+    case InstEncoding::VOPC:
+        return "VOPC";
+    case InstEncoding::VOP3:
+        return "VOP3";
+    case InstEncoding::VOP3P:
+        return "VOP3P";
+    case InstEncoding::EXP:
+        return "EXP";
+    case InstEncoding::VINTRP:
+        return "VINTRP";
+    case InstEncoding::DS:
+        return "DS";
+    case InstEncoding::MUBUF:
+        return "MUBUF";
+    case InstEncoding::MTBUF:
+        return "MTBUF";
+    case InstEncoding::MIMG:
+        return "MIMG";
+    case InstEncoding::SMRD:
+        return "SMRD";
+    case InstEncoding::SOPK:
+        return "SOPK";
+    case InstEncoding::SOP2:
+        return "SOP2";
+    case InstEncoding::VOP2:
+        return "VOP2";
+    default:
+        return "ILLEGAL";
+    }
+}
+
+static bool WritesCarry(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_ADD_I32:
+    case Opcode::V_SUB_I32:
+    case Opcode::V_SUBREV_I32:
+    case Opcode::V_ADDC_U32:
+    case Opcode::V_SUBB_U32:
+    case Opcode::V_SUBBREV_U32:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void Translator::LogMissingOpcode(const GcnInst& inst) {
-    LOG_ERROR(Render_Recompiler, "Unknown opcode {} ({}, category = {})",
-              magic_enum::enum_name(inst.opcode), u32(inst.opcode),
-              magic_enum::enum_name(inst.category));
+    static std::mutex mutex;
+    static std::set<std::pair<u64, u32>> seen;
     info.translation_failed = true;
+    std::scoped_lock lock{mutex};
+    if (seen.emplace(info.pgm_hash, u32(inst.opcode)).second) {
+        LOG_ERROR(Render_Recompiler,
+                  "ShaderGap: shader {:#x} stage {} unknown opcode {} ({}), category {}, encoding "
+                  "{:#x} ({}), encoding op {}, pc {:#x}",
+                  info.pgm_hash, info.hw_stage, magic_enum::enum_name(inst.opcode),
+                  u32(inst.opcode), magic_enum::enum_name(inst.category), u32(inst.encoding),
+                  EncodingName(inst.encoding), inst.encoding_op, pc - inst.length);
+    }
+}
+
+void Translator::LogOperandGap(const GcnInst& inst, std::string_view reason) {
+    static std::mutex mutex;
+    static std::set<std::pair<u64, u32>> seen;
+    info.translation_failed = true;
+    std::scoped_lock lock{mutex};
+    if (seen.emplace(info.pgm_hash, pc).second) {
+        LOG_ERROR(Render_Recompiler, "ShaderGap: shader {:#x} stage {} {} on {} ({}), pc {:#x}",
+                  info.pgm_hash, info.hw_stage, reason, magic_enum::enum_name(inst.opcode),
+                  EncodingName(inst.encoding), pc - inst.length);
+    }
+}
+
+void Translator::EmitVectorAluModified(const GcnInst& inst) {
+    const auto& dpp = inst.src[0].dpp;
+    const InstOperand& dst = inst.dst[0];
+    const bool has_sdwa_dst = u32(dst.sdwa_sel) < u32(SdwaSelector::Dword);
+    if (!dpp && !has_sdwa_dst) {
+        EmitVectorAlu(inst);
+        return;
+    }
+
+    const auto is_wide = [](const InstOperand& operand) {
+        return operand.field != OperandField::Undefined &&
+               (operand.type == ScalarType::Float64 || operand.type == ScalarType::Uint64 ||
+                operand.type == ScalarType::Sint64);
+    };
+    if (is_wide(dst) || is_wide(inst.src[0])) {
+        LogOperandGap(inst, "sub-dword or lane operand on a 64-bit instruction");
+        return;
+    }
+
+    IR::U1 lane_enabled = ir.Imm1(true);
+    bool partial = false;
+    if (dpp) {
+        const bool rows_repeat = (dpp->row_mask & 3) == (dpp->row_mask >> 2);
+        if (!rows_repeat) {
+            LogOperandGap(inst, "DPP row mask");
+            return;
+        }
+        if (dpp->row_mask != 0xF || dpp->bank_mask != 0xF) {
+            const IR::U32 lane = ir.LaneId();
+            const IR::U32 bank =
+                ir.BitFieldExtract(lane, ir.Imm32(2), ir.Imm32(2));
+            const IR::U32 row = ir.BitFieldExtract(lane, ir.Imm32(4), ir.Imm32(1));
+            const IR::U32 bank_bit =
+                ir.BitFieldExtract(ir.Imm32(u32(dpp->bank_mask)), bank, ir.Imm32(1));
+            const IR::U32 row_bit =
+                ir.BitFieldExtract(ir.Imm32(u32(dpp->row_mask)), row, ir.Imm32(1));
+            lane_enabled = ir.INotEqual(ir.BitwiseAnd(bank_bit, row_bit), ir.Imm32(0));
+            partial = true;
+        }
+        const bool plain_or = inst.opcode == Opcode::V_OR_B32 &&
+                              inst.src[1].field == OperandField::VectorGPR &&
+                              dst.field == OperandField::VectorGPR &&
+                              inst.src[1].code == dst.code && !inst.src[0].input_modifier.neg &&
+                              !inst.src[0].input_modifier.abs &&
+                              !inst.src[1].input_modifier.neg && !inst.src[1].input_modifier.abs;
+        if (!dpp->bc && !plain_or) {
+            const bool mirror = dpp->op == DppCtrl::DppRowMirror ||
+                                dpp->op == DppCtrl::DppRowHalfMirror;
+            const u32 ctrl = mirror ? u32(dpp->op) : u32(dpp->op) & 0x1F0u | dpp->value;
+            lane_enabled = ir.LogicalAnd(lane_enabled, ir.DppLaneValid(ctrl, ir.GetExec()));
+            partial = true;
+        }
+    }
+
+    const bool plain_dst = dst.field == OperandField::VectorGPR && inst.encoding != InstEncoding::VOPC;
+    if ((partial || has_sdwa_dst) && !plain_dst) {
+        LogOperandGap(inst, "partial write without a vector destination");
+        return;
+    }
+    if (partial && (inst.dst_count > 1 || WritesCarry(inst.opcode))) {
+        LogOperandGap(inst, "partial DPP write with a carry destination");
+        return;
+    }
+    if (!plain_dst) {
+        EmitVectorAlu(inst);
+        return;
+    }
+
+    const IR::VectorReg reg{dst.code};
+    const IR::U32 previous = ir.GetVectorReg<IR::U32>(reg);
+    EmitVectorAlu(inst);
+    IR::U32 result = ir.GetVectorReg<IR::U32>(reg);
+    if (has_sdwa_dst) {
+        const u32 select = u32(dst.sdwa_sel);
+        const bool is_byte = select <= u32(SdwaSelector::Byte3);
+        const IR::U32 offset = ir.Imm32(is_byte ? select * 8 : (select & 1) * 16);
+        const IR::U32 width = ir.Imm32(is_byte ? 8 : 16);
+        switch (dst.sdwa_dst) {
+        case SdwaDstUnused::Pad:
+            result = ir.ShiftLeftLogical(ir.BitFieldExtract(result, ir.Imm32(0), width), offset);
+            break;
+        case SdwaDstUnused::Sext:
+            result =
+                ir.ShiftLeftLogical(ir.BitFieldExtract(result, ir.Imm32(0), width, true), offset);
+            break;
+        case SdwaDstUnused::Preserve:
+            result = ir.BitFieldInsert(previous, result, offset, width);
+            break;
+        default:
+            LogOperandGap(inst, "SDWA dst_unused");
+            return;
+        }
+    }
+    if (partial) {
+        result = IR::U32{ir.Select(lane_enabled, result, previous)};
+    }
+    ir.SetVectorReg(reg, result);
 }
 
 void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
@@ -1286,9 +1599,12 @@ void Translator::TranslateInstruction(const GcnInst& inst) {
         EmitScalarAlu(inst);
         break;
     case InstCategory::VectorALU:
-        EmitVectorAlu(inst);
+        EmitVectorAluModified(inst);
         break;
     case InstCategory::DebugProfile:
+        break;
+    case InstCategory::Undefined:
+        LogMissingOpcode(inst);
         break;
     default:
         UNREACHABLE();

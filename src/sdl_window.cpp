@@ -32,6 +32,7 @@
 #include "input/input_handler.h"
 #include "input/input_mouse.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/vk_xray.h"
 #include "video_core/renderdoc.h"
 
 #ifdef __APPLE__
@@ -126,6 +127,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
     SDL_SetNumberProperty(props, "flags", SDL_WINDOW_VULKAN);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+    const char* hidpi_env = std::getenv("SHADPS4_HIDPI");
+    const bool hidpi = !(hidpi_env && std::string_view{hidpi_env} == "0");
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, hidpi);
     // Creating the window directly in fullscreen avoids a visible windowed -> fullscreen
     // transition on startup. SDL sizes the window to the display and keeps the requested
     // width/height as the windowed size to restore when leaving fullscreen.
@@ -159,6 +163,12 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // The window geometry is only final once the fullscreen transition has settled; refresh
     // the cached size so the first swapchain and the splashscreen use the real drawable size.
     SDL_GetWindowSizeInPixels(window, &width, &height);
+    int points_width = 0;
+    int points_height = 0;
+    SDL_GetWindowSize(window, &points_width, &points_height);
+    LOG_WARNING(Frontend, "Display: hidpi={} window_points={}x{} window_pixels={}x{} scale={}",
+                hidpi ? 1 : 0, points_width, points_height, width, height,
+                SDL_GetWindowPixelDensity(window));
 
     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
 
@@ -223,6 +233,7 @@ void WindowSDL::WaitEvent() {
 
     switch (event.type) {
     case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_MAXIMIZED:
     case SDL_EVENT_WINDOW_RESTORED:
     case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
@@ -395,6 +406,10 @@ void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
     if (event->type == SDL_EVENT_MOUSE_WHEEL) {
         const SDL_Event* copy = new SDL_Event(*event);
         SDL_AddTimer(33, wheelOffCallback, (void*)copy);
+    }
+
+    if (event->type == SDL_EVENT_KEY_DOWN && event->key.key == SDLK_F1 && !event->key.repeat) {
+        Vulkan::Xray::RequestCapture();
     }
 
     // add/remove it from the list

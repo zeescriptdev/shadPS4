@@ -124,6 +124,8 @@ struct Image : public Common::LRUNode<> {
         depth_uid = depth_image_uid;
     }
 
+    void ResolveDeferredGpuHash();
+
     void DisassociateDepth() {
         depth_id = {};
         depth_uid = {};
@@ -189,6 +191,7 @@ public:
     u64 tick_accessed_last{};
     u64 cpu_hash{};
     u64 gpu_hash{};
+    bool gpu_hash_deferred{};
     u64 head_hash{};
     u64 tail_hash{};
 

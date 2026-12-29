@@ -27,7 +27,18 @@ MemoryManager::MemoryManager()
 
     // Construct vma_map using the regions reserved by the address space
     vm_map.Init(impl.GetUsableRegions(), sdk_version);
-    flex_pool.Init(ORBIS_KERNEL_TOTAL_MEM, 8_GB - ORBIS_KERNEL_TOTAL_MEM);
+    if (::Libraries::Kernel::sceKernelIsNeoMode()) {
+        const u64 total_mem = EmulatorSettings.IsDevKit() ? ORBIS_KERNEL_TOTAL_MEM_DEV_PRO
+                                                          : ORBIS_KERNEL_TOTAL_MEM_PRO;
+        const u64 flex_base = total_mem + EmulatorSettings.GetExtraDmemInMBytes() * 1_MB;
+        const u64 flex_size =
+            ORBIS_KERNEL_TOTAL_MEM_DEV_PRO + ORBIS_KERNEL_FLEXIBLE_MEMORY_SIZE - total_mem;
+        flex_pool.Init(flex_base, flex_size);
+        LOG_WARNING(Kernel_Vmm, "Pro mode flexible pool: base = {:#x}, size = {:#x}", flex_base,
+                    flex_size);
+    } else {
+        flex_pool.Init(ORBIS_KERNEL_TOTAL_MEM, 8_GB - ORBIS_KERNEL_TOTAL_MEM);
+    }
     budget.mlock_limit.fill(ORBIS_KERNEL_FLEXIBLE_MEMORY_SIZE);
 }
 
@@ -70,6 +81,14 @@ void MemoryManager::SetupMemoryRegions(u64 flexible_size, bool use_extended_mem1
     // Initialize dmem and flexible allocators to match limits
     dmem.Init(total_direct_size);
     budget.mlock_limit.fill(total_flexible_size);
+
+    if (is_neo) {
+        ASSERT_MSG(total_direct_size <= flex_pool.GetBaseOffset(),
+                   "Direct memory end {:#x} overlaps flexible pool base {:#x}", total_direct_size,
+                   flex_pool.GetBaseOffset());
+        LOG_WARNING(Kernel_Vmm, "Pro mode direct memory end = {:#x}, flexible pool base = {:#x}",
+                    total_direct_size, flex_pool.GetBaseOffset());
+    }
 
     LOG_INFO(Kernel_Vmm, "Configured memory regions: flexible size = {:#x}, direct size = {:#x}",
              total_flexible_size, total_direct_size);

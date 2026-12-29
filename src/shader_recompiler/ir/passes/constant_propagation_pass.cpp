@@ -95,6 +95,37 @@ void FoldBitCast(IR::Inst& inst, IR::Opcode reverse) {
     }
 }
 
+std::optional<IR::Value> IntegerBits(const IR::Value& value) {
+    if (value.IsImmediate()) {
+        return IR::Value{std::bit_cast<u32>(value.F32())};
+    }
+    const IR::Inst* const inst{value.Inst()};
+    if (inst->GetOpcode() == IR::Opcode::BitCastF32U32) {
+        return inst->Arg(0);
+    }
+    return std::nullopt;
+}
+
+bool FoldBitCastOfSelect(IR::Block& block, IR::Inst& inst) {
+    const IR::Inst* const select{inst.Arg(0).TryInst()};
+    if (select == nullptr || select->GetOpcode() != IR::Opcode::SelectF32) {
+        return false;
+    }
+    const auto true_bits{IntegerBits(select->Arg(1))};
+    const auto false_bits{IntegerBits(select->Arg(2))};
+    if (!true_bits && !false_bits) {
+        return false;
+    }
+    IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+    const auto to_bits = [&ir](const std::optional<IR::Value>& bits, const IR::Value& value) {
+        return bits ? IR::U32{*bits} : ir.BitCast<IR::U32>(IR::F32{value});
+    };
+    const IR::U32 true_value{to_bits(true_bits, select->Arg(1))};
+    const IR::U32 false_value{to_bits(false_bits, select->Arg(2))};
+    inst.ReplaceUsesWithAndRemove(ir.Select(IR::U1{select->Arg(0)}, true_value, false_value));
+    return true;
+}
+
 std::optional<IR::Value> FoldCompositeExtractImpl(IR::Value inst_value, IR::Opcode insert,
                                                   IR::Opcode construct, u32 first_index) {
     IR::Inst* const inst{inst_value.Inst()};
@@ -355,6 +386,9 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
     case IR::Opcode::BitCastF32U32:
         return FoldBitCast<IR::Opcode::BitCastF32U32, f32, u32>(inst, IR::Opcode::BitCastU32F32);
     case IR::Opcode::BitCastU32F32:
+        if (FoldBitCastOfSelect(block, inst)) {
+            return;
+        }
         return FoldBitCast<IR::Opcode::BitCastU32F32, u32, f32>(inst, IR::Opcode::BitCastF32U32);
     case IR::Opcode::PackUint2x32:
         return FoldInverseFunc(inst, IR::Opcode::UnpackUint2x32);

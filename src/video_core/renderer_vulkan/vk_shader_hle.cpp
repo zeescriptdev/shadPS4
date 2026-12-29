@@ -42,6 +42,9 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
     const auto do_copies = [&]() {
         if (!copies.empty()) {
             runtime.CopyBuffer(last_src_buf, last_dst_buf, copies);
+            for (const auto& copy : copies) {
+                buffer_cache.ResolveRetiredWrite(last_dst_buf, copy.dstOffset, copy.size);
+            }
             copies.clear();
         }
     };

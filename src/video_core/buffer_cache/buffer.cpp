@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/dbg_prof.h"
+#include <cstdlib>
 #include <numeric>
 
 #include "common/alignment.h"
@@ -14,6 +15,14 @@
 #include <vk_mem_alloc.h>
 
 namespace VideoCore {
+
+bool NoSparse() {
+    static const bool value = [] {
+        const char* env = std::getenv("SHADPS4_NO_SPARSE");
+        return !(env && env[0] == '0');
+    }();
+    return value;
+}
 
 std::string_view BufferTypeName(MemoryType type) {
     switch (type) {
@@ -85,7 +94,11 @@ void UniqueBuffer::Destroy() {
 void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
                           VmaAllocationInfo* out_alloc_info) {
     const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
-    if (mem_type != MemoryType::Sparse) {
+    const bool sparse_path = mem_type == MemoryType::Sparse && !NoSparse();
+    if (mem_type == MemoryType::Sparse && !sparse_path) {
+        mem_type = MemoryType::DeviceLocal;
+    }
+    if (!sparse_path) {
         const VmaAllocationCreateFlags bda_flag =
             with_bda ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
         VmaAllocationCreateInfo alloc_ci = {
@@ -155,7 +168,7 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         Vulkan::SetObjectName(device, Handle(), "Buffer {:#x}:{:#x}", cpu_addr, size_bytes);
     }
 
-    if (mem_type != MemoryType::Sparse) {
+    if (mem_type != MemoryType::Sparse || NoSparse()) {
         VkMemoryPropertyFlags property_flags{};
         vmaGetAllocationMemoryProperties(instance.GetAllocator(), buffer.allocation,
                                          &property_flags);

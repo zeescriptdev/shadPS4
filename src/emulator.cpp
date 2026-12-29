@@ -12,6 +12,7 @@
 #include <fmt/xchar.h>
 #include <hwinfo/hwinfo.h>
 
+#include "common/dbg_watchdog.h"
 #include "common/debug.h"
 #include "common/logging/log.h"
 #include "input/switch_raw_sticks.h"
@@ -577,6 +578,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     memory = Core::Memory::Instance();
     controllers = Common::Singleton<Input::GameControllers>::Instance();
     Input::SwitchRawSticks::Start();
+    DbgWatchdog::Start();
     linker = Common::Singleton<Core::Linker>::Instance();
 
     // Load renderdoc module

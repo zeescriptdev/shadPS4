@@ -13,6 +13,7 @@ namespace AmdGpu {
 struct Image;
 
 static constexpr size_t NUM_TILE_MODES = 32;
+static constexpr u32 ALT_BANK_SWIZZLE_SHIFT = 12;
 
 enum class PipeConfig : u32 {
     P2 = 0,

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <magic_enum/magic_enum.hpp>
 #include "common/assert.h"
 #include "shader_recompiler/frontend/translate/translate.h"
@@ -96,6 +97,20 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_BFE(inst, false);
         case Opcode::S_ABSDIFF_I32:
             return S_ABSDIFF_I32(inst);
+        case Opcode::S_LSHL1_ADD_U32:
+            return S_LSHL_ADD_U32(1, inst);
+        case Opcode::S_LSHL2_ADD_U32:
+            return S_LSHL_ADD_U32(2, inst);
+        case Opcode::S_LSHL3_ADD_U32:
+            return S_LSHL_ADD_U32(3, inst);
+        case Opcode::S_LSHL4_ADD_U32:
+            return S_LSHL_ADD_U32(4, inst);
+        case Opcode::S_PACK_LL_B32_B16:
+            return S_PACK_B32_B16(false, false, inst);
+        case Opcode::S_PACK_LH_B32_B16:
+            return S_PACK_B32_B16(false, true, inst);
+        case Opcode::S_PACK_HH_B32_B16:
+            return S_PACK_B32_B16(true, true, inst);
 
             // SOP1
         case Opcode::S_MOV_B32:
@@ -106,6 +121,8 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_NOT_B64(inst);
         case Opcode::S_WQM_B64:
             break;
+        case Opcode::S_SEXT_I32_I16:
+            return S_SEXT_I32_I16(inst);
         case Opcode::S_BREV_B32:
             return S_BREV_B32(inst);
         case Opcode::S_BCNT1_I32_B32:
@@ -484,6 +501,41 @@ void Translator::S_ABSDIFF_I32(const GcnInst& inst) {
     ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
 }
 
+void Translator::S_LSHL_ADD_U32(u32 shift, const GcnInst& inst) {
+    static std::atomic<u32> logged{};
+    const u32 bit{1U << (shift - 1)};
+    if ((logged.fetch_or(bit) & bit) == 0) {
+        LOG_WARNING(Render_Recompiler,
+                    "ProSop2: {} translated (GFX9 numbering assumed), shader hash {:#x}",
+                    magic_enum::enum_name(inst.opcode), info.pgm_hash);
+    }
+    const IR::U32 src0{GetSrc(inst.src[0])};
+    const IR::U32 src1{GetSrc(inst.src[1])};
+    const IR::U32 shifted{ir.ShiftLeftLogical(src0, ir.Imm32(shift))};
+    const IR::U32 result{ir.IAdd(shifted, src1)};
+    SetDst(inst.dst[0], result);
+    const IR::U32 shifted_out{ir.ShiftRightLogical(src0, ir.Imm32(32 - shift))};
+    ir.SetScc(ir.LogicalOr(ir.INotEqual(shifted_out, ir.Imm32(0)),
+                           ir.ILessThan(result, shifted, false)));
+}
+
+void Translator::S_PACK_B32_B16(bool src0_high, bool src1_high, const GcnInst& inst) {
+    static std::atomic<u32> logged{};
+    const u32 bit{1U << ((src0_high ? 2U : 0U) | (src1_high ? 1U : 0U))};
+    if ((logged.fetch_or(bit) & bit) == 0) {
+        LOG_WARNING(Render_Recompiler,
+                    "ProSop2: {} translated (GFX9 numbering assumed), shader hash {:#x}",
+                    magic_enum::enum_name(inst.opcode), info.pgm_hash);
+    }
+    const IR::U32 src0{GetSrc(inst.src[0])};
+    const IR::U32 src1{GetSrc(inst.src[1])};
+    const IR::U32 low{src0_high ? IR::U32{ir.ShiftRightLogical(src0, ir.Imm32(16))}
+                                : IR::U32{ir.BitwiseAnd(src0, ir.Imm32(0xFFFFU))}};
+    const IR::U32 high{src1_high ? IR::U32{ir.BitwiseAnd(src1, ir.Imm32(0xFFFF0000U))}
+                                 : IR::U32{ir.ShiftLeftLogical(src1, ir.Imm32(16))}};
+    SetDst(inst.dst[0], IR::U32{ir.BitwiseOr(low, high)});
+}
+
 // SOPK
 
 void Translator::S_MOVK(const GcnInst& inst, bool is_conditional) {
@@ -559,6 +611,11 @@ void Translator::S_NOT_B64(const GcnInst& inst) {
     SetDst64(inst.dst[0], result);
 }
 
+void Translator::S_SEXT_I32_I16(const GcnInst& inst) {
+    SetDst(inst.dst[0],
+           ir.BitFieldExtract(GetSrc(inst.src[0]), ir.Imm32(0), ir.Imm32(16), true));
+}
+
 void Translator::S_BREV_B32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.BitReverse(GetSrc(inst.src[0])));
 }
@@ -627,6 +684,12 @@ void Translator::S_SAVEEXEC_B64(NegateMode negate, bool is_or, const GcnInst& in
     IR::U64 exec{ir.Ballot(ir.GetExec())};
     const IR::U64 src{GetSrc64(inst.src[0])};
     SetDst64(inst.dst[0], exec);
+
+    if (negate == NegateMode::Src1 && is_or && inst.src[0].field == OperandField::ExecLo) {
+        ir.SetExec(ir.Imm1(true));
+        ir.SetScc(ir.Imm1(true));
+        return;
+    }
 
     // Update EXEC.
     if (negate == NegateMode::Src1) {

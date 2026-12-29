@@ -41,6 +41,12 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
     SetSurfaceProperties();
 
+    static vk::Extent2D logged_extent{};
+    if (logged_extent != extent) {
+        logged_extent = extent;
+        LOG_WARNING(Render_Vulkan, "Display: swapchain={}x{}", extent.width, extent.height);
+    }
+
     const std::array queue_family_indices = {
         instance.GetGraphicsQueueFamilyIndex(),
         instance.GetPresentQueueFamilyIndex(),

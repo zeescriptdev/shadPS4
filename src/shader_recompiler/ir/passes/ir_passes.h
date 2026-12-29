@@ -12,6 +12,7 @@
 
 namespace Shader {
 struct Profile;
+struct Pools;
 void InjectClipDistanceAttributes(IR::Program& program, RuntimeInfo& runtime_info);
 } // namespace Shader
 
@@ -27,6 +28,14 @@ void PhiSimplificationPass(IR::Program& program);
 void InverseBallotEliminationPass(IR::Program& program);
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile);
+bool Wave64LockstepEnabled();
+void Wave64LockstepPass(IR::Program& program, Pools& pools, const RuntimeInfo& runtime_info,
+                        const Profile& profile);
+[[nodiscard]] bool IsLockstepExchange(const IR::Inst& inst);
+[[nodiscard]] bool NeedsWave64Mask(IR::Inst& ballot);
+[[nodiscard]] std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program);
+bool WaveReduceEnabled();
+void WaveReducePass(IR::Program& program);
 void LowerHardwareIntrinsics(IR::Program& program);
 void LowerPhisToRegsPass(IR::Program& program);
 void DeadCodeEliminationPass(IR::Program& program);

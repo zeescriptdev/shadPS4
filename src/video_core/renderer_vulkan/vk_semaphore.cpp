@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include "video_core/renderer_vulkan/vk_breadcrumb.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -35,7 +36,8 @@ void Semaphore::Refresh() {
         this_tick = gpu_tick.load(std::memory_order_acquire);
         auto [counter_result, cntr] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
         ASSERT_MSG(counter_result == vk::Result::eSuccess,
-                   "Failed to get master semaphore value: {}", vk::to_string(counter_result));
+                   "Failed to get master semaphore value: {}; {}", vk::to_string(counter_result),
+                   Breadcrumb::Describe());
         counter = cntr;
         if (counter < this_tick) {
             return;
@@ -62,7 +64,9 @@ void Semaphore::Wait(u64 tick) {
         .pValues = &tick,
     };
 
-    while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) != vk::Result::eSuccess) {
+    vk::Result wait_result = vk::Result::eTimeout;
+    while (wait_result != vk::Result::eSuccess && wait_result != vk::Result::eErrorDeviceLost) {
+        wait_result = instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT);
     }
     Refresh();
 }

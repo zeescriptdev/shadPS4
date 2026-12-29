@@ -341,6 +341,7 @@ struct Dpp {
 struct GcnInst {
     Opcode opcode;
     InstEncoding encoding;
+    u32 encoding_op;
     InstClass inst_class;
     InstCategory category;
     InstControl control;

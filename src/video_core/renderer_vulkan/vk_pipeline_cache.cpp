@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/dbg_watchdog.h"
 #include "video_core/dbg_prof.h"
+#include <fmt/ranges.h>
 #include <algorithm>
 #include <chrono>
 #include <fstream>
@@ -9,6 +11,7 @@
 #include <cstdlib>
 #include <ranges>
 
+#include "common/assert.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -16,6 +19,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
@@ -765,7 +769,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         }
         if (pipe_wait_budget_ns > 0) {
             const auto wait_start = std::chrono::steady_clock::now();
+            DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "pipe:wait");
             compiler->WaitFor(pipeline, pipe_wait_budget_ns);
+            DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "pipe:done");
             const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     std::chrono::steady_clock::now() - wait_start)
                                     .count();
@@ -776,6 +782,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     }
     if (!pipeline->IsReady()) {
         ++stats.skipped_draws;
+        DbgProf::FrameLog::SkipNotReady();
         return nullptr;
     }
     if (pipeline->IsFailed()) {
@@ -923,6 +930,7 @@ bool PipelineCache::RefreshGraphicsStages() {
     fetch_shader = nullptr;
 
     Shader::Backend::Bindings binding{};
+    bool stage_failed{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
         const auto stage_in_idx = static_cast<u32>(stage_in);
         const auto stage_out_idx = static_cast<u32>(stage_out);
@@ -942,6 +950,10 @@ bool PipelineCache::RefreshGraphicsStages() {
         const auto params = AmdGpu::GetParams(*pgm);
         std::tie(infos[stage_out_idx], modules[stage_out_idx], key.stage_hashes[stage_out_idx]) =
             GetProgram(stage_in, stage_out, params, binding);
+        if (!infos[stage_out_idx]) {
+            stage_failed = true;
+            return false;
+        }
         return true;
     };
 
@@ -949,6 +961,9 @@ bool PipelineCache::RefreshGraphicsStages() {
     modules.fill(nullptr);
 
     bind_stage(HwStage::Fragment, SwStage::Fragment);
+    if (stage_failed) {
+        return false;
+    }
 
     const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
@@ -1017,6 +1032,9 @@ bool PipelineCache::RefreshGraphicsStages() {
         LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
         return false;
     }
+    if (stage_failed) {
+        return false;
+    }
 
     const auto* vs_info = infos[static_cast<u32>(SwStage::Vertex)];
     if (vs_info && fetch_shader && !instance.IsVertexInputDynamicState()) {
@@ -1042,11 +1060,12 @@ bool PipelineCache::RefreshComputeKey() {
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
     std::tie(infos[0], modules[0], compute_key.value) =
         GetProgram(HwStage::Compute, SwStage::Compute, cs_params, binding);
-    return true;
+    return infos[0] != nullptr;
 }
 
 void PipelineCache::InitializeDescriptorReader(Shader::Info& info) {
     info.read_descriptor_memory = [this](VAddr address, void* destination, u64 size) {
+        const Common::AssertThrowScope suspend{false};
         auto* memory = Core::Memory::Instance();
         if (!memory->IsValidGpuMapping(address, size)) {
             return false;
@@ -1060,6 +1079,7 @@ void PipelineCache::InitializeDescriptorReader(Shader::Info& info) {
     };
     info.acquire_packed_table = [this](VAddr address, u64 size, u32 stride_dw, u32 offset_dw,
                                        u32 count) {
+        const Common::AssertThrowScope suspend{false};
         return AcquirePackedTable(address, size, stride_dw, offset_dw, count);
     };
 }
@@ -1149,6 +1169,53 @@ Shader::Info::PackedTableRef PipelineCache::AcquirePackedTable(VAddr address, u6
     return {table.packed.data(), table.generation, table.extent};
 }
 
+static void SaveGapShader(std::span<const u32> code, const std::string& name) {
+    const char* env_dir = std::getenv("SHADPS4_SHADER_GAP_DIR");
+    const std::filesystem::path dir =
+        env_dir && env_dir[0] != '\0'
+            ? std::filesystem::path{env_dir}
+            : Common::FS::GetUserPath(Common::FS::PathType::ShaderDir) / "dumps" / "gaps";
+    const auto path = dir / fmt::format("{}.bin", name);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    file.write(reinterpret_cast<const char*>(code.data()),
+               static_cast<std::streamsize>(code.size_bytes()));
+    file.close();
+    if (file.fail()) {
+        LOG_ERROR(Render_Vulkan, "ShaderGap: could not save {}", path.string());
+    } else {
+        LOG_ERROR(Render_Vulkan, "ShaderGap: saved {}", path.string());
+    }
+}
+
+static void SaveSuspectShader(const Shader::Info& info, std::span<const u32> code) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADPS4_SUSPECT_DUMP");
+        return !env || env[0] != '0';
+    }();
+    static std::mutex mutex;
+    static std::unordered_set<u64> saved;
+    if (!enabled || info.suspect_reasons.empty()) {
+        return;
+    }
+    const std::scoped_lock lock{mutex};
+    if (!saved.insert(info.pgm_hash).second) {
+        return;
+    }
+    const auto dir = Common::FS::GetUserPath(Common::FS::PathType::ShaderDir) / "dumps" / "suspect";
+    const auto path = dir / fmt::format("{}_{:#018x}.bin", info.hw_stage, info.pgm_hash);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream file{path, std::ios::binary | std::ios::trunc};
+    file.write(reinterpret_cast<const char*>(code.data()),
+               static_cast<std::streamsize>(code.size_bytes()));
+    file.close();
+    LOG_WARNING(Render_Vulkan, "suspect shader {:#x} stage {} reason: {} ({})", info.pgm_hash,
+                info.hw_stage, fmt::join(info.suspect_reasons, "; "),
+                file.fail() ? "save failed" : "saved");
+}
+
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding) {
@@ -1157,9 +1224,54 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const auto translate_start = std::chrono::steady_clock::now();
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
 
-    InitializeDescriptorReader(info);
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    std::vector<u32> spv;
+    std::optional<std::vector<u32>> patch;
+    bool is_patched{};
+    vk::ShaderModule module{};
+
+    const auto compile = [&] {
+        InitializeDescriptorReader(info);
+        const auto ir_program =
+            Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+        if (info.translation_failed) {
+            SaveGapShader(code, GetShaderName(info.hw_stage, info.pgm_hash));
+        }
+        spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+        patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
+        is_patched = patch && EmulatorSettings.IsPatchShaders();
+        if (is_patched) {
+            LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
+            module = CompileSPV(*patch, instance.GetDevice());
+        } else {
+            module = CompileSPV(spv, instance.GetDevice());
+        }
+    };
+
+    if (Shader::Gcn::ShaderGapContinue()) {
+        std::optional<std::string> error;
+        try {
+            const Common::AssertThrowScope scope;
+            compile();
+        } catch (const std::exception& e) {
+            error = e.what();
+        } catch (...) {
+            error = "unknown exception";
+        }
+        SaveSuspectShader(info, code);
+        if (error) {
+            if (failed_shaders.insert(info.pgm_hash).second) {
+                LOG_ERROR(Render_Vulkan,
+                          "ShaderGap: shader {:#x} stage {} translation aborted: {}",
+                          info.pgm_hash, info.hw_stage, *error);
+                SaveGapShader(code, GetShaderName(info.hw_stage, info.pgm_hash));
+                Common::Log::Flush();
+            }
+            return vk::ShaderModule{};
+        }
+    } else {
+        compile();
+        SaveSuspectShader(info, code);
+    }
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
     if (PipeStats::Enabled()) {
         LOG_WARNING(Render_Vulkan, "DBG spv {} {:#x} perm={} words={} xxh3={:#x}", info.hw_stage,
@@ -1167,22 +1279,13 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                     XXH3_64bits(spv.data(), spv.size() * sizeof(u32)));
     }
 
-    vk::ShaderModule module;
     static const bool dbg_capture = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
-
-    auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
-    const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
-    if (is_patched) {
-        LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
-        module = CompileSPV(*patch, instance.GetDevice());
-    } else {
-        module = CompileSPV(spv, instance.GetDevice());
-    }
-
     if (dbg_capture) {
         dbg_spv[reinterpret_cast<u64>(static_cast<VkShaderModule>(module))] = spv;
     }
-    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    if (!info.translation_failed) {
+        RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    }
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
@@ -1202,11 +1305,19 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(hw_stage, sw_stage);
     auto [it_pgm, new_program] = program_cache.try_emplace(params.hash);
+    const auto failed = std::make_tuple(static_cast<const Shader::Info*>(nullptr),
+                                        vk::ShaderModule{}, u64{0});
+    if (!new_program && it_pgm.value()->modules.empty() && failed_shaders.contains(params.hash)) {
+        return failed;
+    }
     if (new_program) {
         it_pgm.value() = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto& program = it_pgm.value();
         auto start = binding;
         const auto module = CompileModule(program->info, runtime_info, params.code, 0, binding);
+        if (!module) {
+            return failed;
+        }
         auto spec = Shader::StageSpecialization(program->info, runtime_info, profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
 
@@ -1233,8 +1344,15 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
 
     const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
     if (it == program->modules.end()) {
+        if (failed_shaders.contains(params.hash)) {
+            return failed;
+        }
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        if (!module) {
+            return failed;
+        }
+        info.translation_failed = info.translation_failed || new_info.translation_failed;
         if (std::getenv("SHADPS4_RT_DUMP_DIR")) {
             const auto signature = [](const Shader::Info& i) {
                 std::string text = fmt::format("buffers={} images=[", i.buffers.size());

@@ -714,6 +714,18 @@ U32 IREmitter::ReadFirstLane(const U32& value) {
     return Inst<U32>(Opcode::ReadFirstLane, value);
 }
 
+U32 IREmitter::SubgroupOr(const U32& value) {
+    return Inst<U32>(Opcode::SubgroupOr, value);
+}
+
+U32 IREmitter::DppShuffle(const U32& value, u32 dpp_ctrl, const U1& exec) {
+    return Inst<U32>(Opcode::DppShuffle, value, Imm32(dpp_ctrl), exec);
+}
+
+U1 IREmitter::DppLaneValid(u32 dpp_ctrl, const U1& exec) {
+    return Inst<U1>(Opcode::DppLaneValid, Imm32(dpp_ctrl), exec);
+}
+
 U32 IREmitter::ReadLane(const U32& value, const U32& lane) {
     return Inst<U32>(Opcode::ReadLane, value, lane);
 }

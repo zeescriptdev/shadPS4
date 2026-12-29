@@ -3,14 +3,21 @@
 
 #include "video_core/dbg_prof.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <string>
 #include <xxhash.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #include "common/assert.h"
+#include "common/dbg_watchdog.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/hash.h"
@@ -24,6 +31,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
+#include "video_core/buffer_cache/mem_stats.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
 
@@ -55,6 +63,31 @@ static u64 HashBackingMemory(VAddr virtual_addr, u64 size) {
     const u64 hash = XXH3_64bits_digest(state);
     XXH3_freeState(state);
     return hash;
+}
+
+bool TextureCache::LazyGpuHashEnabled() {
+    static const bool enabled = [] {
+        const char* lazy = std::getenv("SHADPS4_LAZY_GPU_HASH");
+        const char* keep = std::getenv("SHADPS4_KEEP_GPU_HASH");
+        const bool keep_on = keep && std::string_view(keep) == "1";
+        const bool value = !(lazy && std::string_view(lazy) == "0") && !keep_on &&
+                           !DbgProf::HashLog::CheckEnabled();
+        LOG_WARNING(Render_Vulkan, "LazyGpuHash: active={} (SHADPS4_LAZY_GPU_HASH)", value ? 1 : 0);
+        return value;
+    }();
+    return enabled;
+}
+
+void Image::ResolveDeferredGpuHash() {
+    if (!gpu_hash_deferred) {
+        return;
+    }
+    gpu_hash_deferred = false;
+    if (gpu_hash != 0 || info.guest_address == 0 || info.guest_size == 0) {
+        return;
+    }
+    gpu_hash = HashBackingMemory(info.guest_address, info.guest_size);
+    TextureCache::gpu_hash_stats.resolved.fetch_add(1, std::memory_order_relaxed);
 }
 
 static bool VerifyGpuHash(Image& image, const char* where) {
@@ -100,15 +133,89 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     pressure_gc_samplers = max_samplers * 7 / 8;
     critical_gc_samplers = max_samplers * 15 / 16;
 
-    // Set up garbage collection parameters.
-    if (!instance.CanReportMemoryUsage()) {
-        trigger_gc_memory = 0;
-        pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
-        critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
+    const auto publish_thresholds = [this] {
+        VideoCore::MemStats::gc_image_mode.store(gc_image_mode);
+        VideoCore::MemStats::gc_trigger.store(trigger_gc_memory);
+        VideoCore::MemStats::gc_pressure.store(pressure_gc_memory);
+        VideoCore::MemStats::gc_critical.store(critical_gc_memory);
+        LOG_WARNING(Render_Vulkan, "GcMode: mode={} trigger_mib={} pressure_mib={} critical_mib={}",
+                    gc_image_mode ? "images" : "device", trigger_gc_memory >> 20,
+                    pressure_gc_memory >> 20, critical_gc_memory >> 20);
+    };
+
+    if (const char* env = std::getenv("SHADPS4_GC_MODE"); env && env[0] != '\0') {
+        const std::string_view mode{env};
+        if (mode == "device") {
+            gc_image_mode = false;
+        } else if (mode != "images") {
+            LOG_WARNING(Render_Vulkan, "GcMode: SHADPS4_GC_MODE='{}' unknown, using images", env);
+        }
+    }
+
+    if (gc_image_mode) {
+        std::array<long long, 3> limits{3072, 4096, 5120};
+        if (const char* env = std::getenv("SHADPS4_GC_IMAGE_MB"); env && env[0] != '\0') {
+            std::array<long long, 3> parsed{};
+            const char* cursor = env;
+            bool valid = true;
+            for (size_t i = 0; i < parsed.size() && valid; ++i) {
+                char* end = nullptr;
+                parsed[i] = std::strtoll(cursor, &end, 10);
+                const char separator = i + 1 < parsed.size() ? ',' : '\0';
+                valid = end != cursor && *end == separator && parsed[i] >= 256 &&
+                        parsed[i] <= 65536 && (i == 0 || parsed[i] > parsed[i - 1]);
+                cursor = valid && separator != '\0' ? end + 1 : end;
+            }
+            if (valid) {
+                limits = parsed;
+            } else {
+                LOG_WARNING(Render_Vulkan,
+                            "GcMode: SHADPS4_GC_IMAGE_MB='{}' invalid (three ascending MiB values "
+                            "256..65536), ignored",
+                            env);
+            }
+        }
+        trigger_gc_memory = static_cast<u64>(limits[0]) * 1_MB;
+        pressure_gc_memory = static_cast<u64>(limits[1]) * 1_MB;
+        critical_gc_memory = static_cast<u64>(limits[2]) * 1_MB;
+        publish_thresholds();
         return;
     }
 
-    const s64 device_local_memory = static_cast<s64>(instance.GetTotalMemoryBudget());
+    const auto publish_gc = [this, &publish_thresholds](const char* source, s64 budget) {
+        publish_thresholds();
+        LOG_WARNING(Render_Vulkan,
+                    "VramBudget: source={} budget_mib={} usage_source={} trigger_mib={} "
+                    "pressure_mib={} critical_mib={} (SHADPS4_VRAM_BUDGET_MB)",
+                    source, budget >> 20,
+                    instance.CanReportMemoryUsage() ? "driver_allocated_size" : "image_bytes",
+                    trigger_gc_memory >> 20, pressure_gc_memory >> 20, critical_gc_memory >> 20);
+    };
+
+    s64 budget_override = 0;
+    if (const char* env = std::getenv("SHADPS4_VRAM_BUDGET_MB"); env && env[0] != '\0') {
+        char* end = nullptr;
+        const long long mb = std::strtoll(env, &end, 10);
+        if (end != env && *end == '\0' && mb >= 1024 && mb <= 1048576) {
+            budget_override = static_cast<s64>(mb) * 1_MB;
+        } else {
+            LOG_WARNING(Render_Vulkan,
+                        "VramBudget: SHADPS4_VRAM_BUDGET_MB='{}' invalid (1024..1048576), ignored",
+                        env);
+        }
+    }
+
+    if (!instance.CanReportMemoryUsage() && budget_override == 0) {
+        trigger_gc_memory = 0;
+        pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
+        critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
+        publish_gc("fixed_default", DEFAULT_CRITICAL_GC_MEMORY);
+        return;
+    }
+
+    const s64 device_local_memory = budget_override != 0
+                                        ? budget_override
+                                        : static_cast<s64>(instance.GetTotalMemoryBudget());
     const s64 min_spacing_expected = device_local_memory - 1_GB;
     const s64 min_spacing_critical = device_local_memory - 512_MB;
     const s64 mem_threshold = std::min<s64>(device_local_memory, TARGET_GC_THRESHOLD);
@@ -125,6 +232,7 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
         std::max<s64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
                       min_critical_floor));
     trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
+    publish_gc(budget_override != 0 ? "env" : "driver_heap_budget", device_local_memory);
 }
 
 TextureCache::~TextureCache() = default;
@@ -139,6 +247,7 @@ void TextureCache::ProcessDownloadImages() {
     }
     download_images.clear();
     DbgProf::Scope prof_fin{DbgProf::FinishDownloadImages};
+    DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "readback:tex");
     scheduler.Finish();
     scheduler.PopPendingOperations();
 }
@@ -310,6 +419,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
         scheduler.DeferPriorityOperation(std::move(write_data));
     } else if (is_sync) {
         DbgProf::Scope prof_fin{DbgProf::FinishTexB};
+        DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "readback:tex");
         scheduler.Finish();
         write_data();
     } else {
@@ -461,7 +571,17 @@ void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
         if (image.gpu_hash != 0 && DbgProf::HashLog::CheckEnabled()) {
             VerifyGpuHash(image, "skip");
         }
+        if (image.gpu_hash == 0 && LazyGpuHashEnabled() &&
+            True(image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::GpuDirty))) {
+            if (!image.gpu_hash_deferred) {
+                image.gpu_hash_deferred = true;
+                gpu_hash_stats.deferred.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
         if (image.gpu_hash == 0) {
+            gpu_hash_stats.immediate.fetch_add(1, std::memory_order_relaxed);
+            image.gpu_hash_deferred = false;
             DbgProf::Scope prof_hash{DbgProf::HashImg};
             DbgProf::Count1(DbgProf::HashKB);
             if (DbgProf::HashLog::Enabled()) {
@@ -848,6 +968,70 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     return new_image_id;
 }
 
+static void LogOverlapFailure(const ImageInfo& req, const Image& got, int view_mip,
+                              int view_slice) {
+    static std::mutex overlap_mutex;
+    static std::unordered_map<u64, u32> overlap_counts;
+    const auto& gi = got.info;
+    u64 key = HashCombine(u64{req.guest_address}, u64{req.guest_size});
+    key = HashCombine(key, u64{gi.guest_address});
+    key = HashCombine(key, u64{gi.guest_size});
+    key = HashCombine(key, u64{req.resources.levels});
+    key = HashCombine(key, u64{req.resources.layers});
+    u32 count;
+    {
+        std::scoped_lock lock{overlap_mutex};
+        count = ++overlap_counts[key];
+    }
+    if (count != 1 && count % 256 != 0) {
+        return;
+    }
+    const auto describe = [](const ImageInfo& i) {
+        return fmt::format("addr={:#x} size={:#x} fmt={} type={} {}x{}x{} pitch={} levels={} "
+                           "layers={} tile={}",
+                           i.guest_address, i.guest_size, vk::to_string(i.pixel_format),
+                           static_cast<u32>(i.type), i.size.width, i.size.height, i.size.depth,
+                           i.pitch, i.resources.levels, i.resources.layers,
+                           static_cast<u32>(i.tile_mode));
+    };
+    LOG_WARNING(Render_Vulkan,
+                "Image overlap resolve failed count={} req[{}] got[{} bound={} target={} rt={} "
+                "depth={}] view_mip={} view_slice={}",
+                count, describe(req), describe(gi), got.binding.is_bound, got.binding.is_target,
+                got.usage.render_target, got.usage.depth_target, view_mip, view_slice);
+}
+
+static u64 tex_alias_views = 0;
+static u64 tex_alias_kept = 0;
+
+static void LogTexAlias() {
+    static auto last = std::chrono::steady_clock::now();
+    static u64 last_total = 0;
+    const u64 total = tex_alias_views + tex_alias_kept;
+    if (total == last_total) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(10)) {
+        return;
+    }
+    last = now;
+    last_total = total;
+    LOG_WARNING(Render_Vulkan, "TexAlias: served {} requests as views, 0 grows, {} kept both",
+                tex_alias_views, tex_alias_kept);
+}
+
+static bool CanKeepBoth(const ImageInfo& req, const ImageInfo& cached) {
+    return req.guest_address == cached.guest_address && req.tile_mode == cached.tile_mode &&
+           req.pitch == cached.pitch && req.size.width == cached.size.width &&
+           req.size.height == cached.size.height && req.size.depth == cached.size.depth &&
+           req.num_bits == cached.num_bits && req.num_samples == cached.num_samples &&
+           req.props.is_block == cached.props.is_block && !req.props.is_depth &&
+           !cached.props.is_depth && req.type != AmdGpu::ImageType::Color3D &&
+           cached.type != AmdGpu::ImageType::Color3D &&
+           IsVulkanFormatCompatible(cached.pixel_format, req.pixel_format);
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
 
@@ -914,12 +1098,19 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             // Cannot reuse this image as we need the exact requested format.
             image_id = {};
         } else if (!image_resolved.info.resources.Contains(info.resources)) {
-            // The image was clearly picked up wrong.
-            FreeImage(image_id);
-            image_id = {};
-            LOG_WARNING(Render_Vulkan, "Image overlap resolve failed");
+            if (CanKeepBoth(info, image_resolved.info) && view_mip <= 0 && view_slice <= 0) {
+                ++tex_alias_kept;
+                image_id = {};
+            } else {
+                LogOverlapFailure(info, image_resolved, view_mip, view_slice);
+                FreeImage(image_id);
+                image_id = {};
+            }
+        } else if (info.pixel_format != image_resolved.info.pixel_format) {
+            ++tex_alias_views;
         }
     }
+    LogTexAlias();
     // Create and register a new image
     if (!image_id) {
         image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
@@ -1155,8 +1346,17 @@ void TextureCache::RefreshImage(Image& image) {
             e.maybe_path++;
         }
     }
-    if (True(image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty))) {
+    static const bool keep_gpu_hash = [] {
+        const char* v = std::getenv("SHADPS4_KEEP_GPU_HASH");
+        return v && std::string_view(v) == "1";
+    }();
+    if (!keep_gpu_hash ||
+        True(image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty))) {
         image.gpu_hash = 0;
+        if (image.gpu_hash_deferred) {
+            image.gpu_hash_deferred = false;
+            gpu_hash_stats.dropped.fetch_add(1, std::memory_order_relaxed);
+        }
     } else if (image.gpu_hash != 0 && DbgProf::HashLog::CheckEnabled()) {
         if (!VerifyGpuHash(image, "keep")) {
             image.gpu_hash = 0;
@@ -1237,6 +1437,9 @@ void TextureCache::RegisterImage(ImageId image_id) {
     image.flags |= ImageFlagBits::Registered;
     image.memory_usage_counter = &total_used_memory;
     total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);
+    VideoCore::MemStats::image_bytes.fetch_add(Common::AlignUp(image.SizeBytes(), 1024),
+                                               std::memory_order_relaxed);
+    VideoCore::MemStats::image_count.fetch_add(1, std::memory_order_relaxed);
     image_lru_cache.Insert(image, gc_tick);
     const auto& info = image.info;
     ASSERT_MSG((info.guest_address & 0xff) == 0, "Trying to register an unaligned image");
@@ -1262,6 +1465,9 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     image.memory_usage_counter = nullptr;
     image_lru_cache.Free(image);
     total_used_memory -= Common::AlignUp(image.SizeBytes(), 1024);
+    VideoCore::MemStats::image_bytes.fetch_sub(Common::AlignUp(image.SizeBytes(), 1024),
+                                               std::memory_order_relaxed);
+    VideoCore::MemStats::image_count.fetch_sub(1, std::memory_order_relaxed);
     ForEachPage(image.info.guest_address, image.info.guest_size, [this, image_id](u64 page) {
         const auto page_it = page_table.find(page);
         ASSERT_MSG(page_it, "Unregistering unregistered page={:#x}", page << Traits::PAGE_BITS);
@@ -1375,13 +1581,91 @@ void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
     }
 }
 
+static u32 SampleSystemPressure() {
+    static const u64 pressure_mib = []() -> u64 {
+        const char* toggle = std::getenv("SHADPS4_GC_PRESSURE");
+        if (toggle && std::string_view{toggle} == "0") {
+            LOG_WARNING(Render_Vulkan, "GcPressure: active=0 (SHADPS4_GC_PRESSURE)");
+            return 0;
+        }
+        u64 limit = 4096;
+        if (const char* env = std::getenv("SHADPS4_GC_FREE_MB"); env && env[0] != '\0') {
+            char* end = nullptr;
+            const long long parsed = std::strtoll(env, &end, 10);
+            if (end != env && *end == '\0' && parsed >= 256 && parsed <= 1048576) {
+                limit = static_cast<u64>(parsed);
+            } else {
+                LOG_WARNING(Render_Vulkan,
+                            "GcPressure: SHADPS4_GC_FREE_MB='{}' invalid (256..1048576), using {}",
+                            env, limit);
+            }
+        }
+        LOG_WARNING(Render_Vulkan, "GcPressure: active=1 pressure_mib={} critical_mib={}", limit,
+                    limit / 2);
+        return limit;
+    }();
+    if (pressure_mib == 0) {
+        return 0;
+    }
+    static std::chrono::steady_clock::time_point sampled{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - sampled < std::chrono::seconds{1}) {
+        return 0;
+    }
+    sampled = now;
+#ifdef __APPLE__
+    static const mach_port_t host = mach_host_self();
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const kern_return_t result =
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+    const u64 page = static_cast<u64>(vm_kernel_page_size);
+    const u64 available =
+        (u64(vm.free_count) + u64(vm.inactive_count) + u64(vm.purgeable_count)) * page;
+    if (result != KERN_SUCCESS || available == 0) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_WARNING(Render_Vulkan,
+                        "GcPressure: host_statistics64 failed result={}, pressure GC inactive",
+                        result);
+        }
+        return 0;
+    }
+    VideoCore::MemStats::system_available_bytes.store(available, std::memory_order_relaxed);
+    const u64 available_mib = available >> 20;
+    return available_mib < pressure_mib / 2 ? 2 : available_mib < pressure_mib ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
 void TextureCache::GarbageCollectImages() {
     if (instance.CanReportMemoryUsage()) {
-        total_used_memory = instance.GetDeviceMemoryUsage();
+        const auto now = std::chrono::steady_clock::now();
+        const bool publish_usage = now - gc_usage_queried >= std::chrono::seconds{1};
+        if (!gc_image_mode || publish_usage) {
+            const u64 device_usage = instance.GetDeviceMemoryUsage();
+            if (!gc_image_mode) {
+                total_used_memory = device_usage;
+            }
+            if (publish_usage) {
+                gc_usage_queried = now;
+                VideoCore::MemStats::gc_device_usage.store(device_usage,
+                                                           std::memory_order_relaxed);
+            }
+        }
     }
-    if (total_used_memory < trigger_gc_memory) {
+    VideoCore::MemStats::gc_seen_usage.store(total_used_memory, std::memory_order_relaxed);
+    constexpr u64 MinSystemGcAge = 64;
+    const u32 sampled_level = SampleSystemPressure();
+    const u32 system_level = gc_tick >= MinSystemGcAge ? sampled_level : 0;
+    const bool over_budget = total_used_memory >= trigger_gc_memory;
+    if (!over_budget && system_level == 0) {
         return;
     }
+    const u64 used_before = total_used_memory;
+    u64 freed_count = 0;
     bool pressured = false;
     bool aggresive = false;
     u64 ticks_to_destroy = 0;
@@ -1395,10 +1679,18 @@ void TextureCache::GarbageCollectImages() {
         ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
+        if (system_level != 0 && !pressured) {
+            const u64 system_age = over_budget || system_level == 2 ? 16 : MinSystemGcAge;
+            ticks_to_destroy = std::min(system_age, gc_tick);
+            num_deletions = system_level == 2 ? 40 : 20;
+        }
     };
     const auto clean_up = [&](Image& image) {
         if (num_deletions == 0) {
             return true;
+        }
+        if (image.binding.is_bound || image.binding.is_target) {
+            return false;
         }
         // An edge write means the guest reused the memory, so the image is freed without download.
         MarkDirtyIfEdgesModified(image);
@@ -1407,6 +1699,8 @@ void TextureCache::GarbageCollectImages() {
             return false;
         }
         --num_deletions;
+        ++freed_count;
+        VideoCore::MemStats::gc_freed.fetch_add(1, std::memory_order_relaxed);
         const auto image_id = slot_images.GetSlotId(image);
         if (download) {
             UntrackImage(image_id);
@@ -1448,6 +1742,7 @@ void TextureCache::GarbageCollectImages() {
 
     if (!maybe_download.empty()) {
         // wait for memory reads to finish
+        DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "readback:tex");
         scheduler.Finish();
         scheduler.PopPendingOperations();
 
@@ -1468,17 +1763,30 @@ void TextureCache::GarbageCollectImages() {
     for (const auto& image_id : download_queue) {
         DownloadImageMemory(image_id, DownloadMemoryFlags::DiscardBufferCache);
     }
+    VideoCore::MemStats::gc_downloads.fetch_add(download_queue.size(), std::memory_order_relaxed);
 
     if (!download_queue.empty()) {
         // We need to make downloads synchronous. It is possible that the contents
         // of the image are requested before they are downloaded in which case
         // outdated buffer cache contents are used instead.
+        DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "readback:tex");
         scheduler.Finish();
         scheduler.PopPendingOperations();
     }
 
     for (const auto& image_id : download_queue) {
         DeleteImage(image_id);
+    }
+
+    if (system_level != 0) {
+        LOG_WARNING(Render_Vulkan,
+                    "GcPressure: level={} available_mib={} freed={} freed_mib={} image_mib={}",
+                    system_level,
+                    VideoCore::MemStats::system_available_bytes.load(std::memory_order_relaxed) >>
+                        20,
+                    freed_count,
+                    used_before > total_used_memory ? (used_before - total_used_memory) >> 20 : 0,
+                    total_used_memory >> 20);
     }
 }
 

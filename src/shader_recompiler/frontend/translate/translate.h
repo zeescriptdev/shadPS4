@@ -29,6 +29,7 @@ enum class ConditionOp : u32 {
     LE,
     TRU,
     U,
+    O,
 };
 
 enum class AtomicOp : u32 {
@@ -114,6 +115,8 @@ public:
     void S_BFE(const GcnInst& inst, bool is_signed);
     void S_BFE_I32(const GcnInst& inst);
     void S_ABSDIFF_I32(const GcnInst& inst);
+    void S_LSHL_ADD_U32(u32 shift, const GcnInst& inst);
+    void S_PACK_B32_B16(bool src0_high, bool src1_high, const GcnInst& inst);
     void S_NOT_B32(const GcnInst& inst);
 
     // SOPK
@@ -126,6 +129,7 @@ public:
     void S_MOV(const GcnInst& inst);
     void S_MOV_B64(const GcnInst& inst);
     void S_NOT_B64(const GcnInst& inst);
+    void S_SEXT_I32_I16(const GcnInst& inst);
     void S_BREV_B32(const GcnInst& inst);
     void S_BCNT1_I32_B32(const GcnInst& inst);
     void S_BCNT1_I32_B64(const GcnInst& inst);
@@ -201,6 +205,21 @@ public:
     void V_MUL_F16(const GcnInst& inst);
     void V_MAX_F16(const GcnInst& inst);
     void V_MIN_F16(const GcnInst& inst);
+    void V_SUBREV_F16(const GcnInst& inst);
+    void V_LDEXP_F16(const GcnInst& inst);
+    void V_RCP_F16(const GcnInst& inst);
+    void V_SQRT_F16(const GcnInst& inst);
+    void V_MAD_F16(const GcnInst& inst);
+    void V_ADD_NC_U16(const GcnInst& inst);
+    void V_ADD_NC_I16(const GcnInst& inst);
+    void V_SUB_NC_I16(const GcnInst& inst);
+    void V_MAD_I16(const GcnInst& inst);
+    void V_PK_MAX_I16(const GcnInst& inst);
+    void V_PK_MIN_I16(const GcnInst& inst);
+    void V_PK_ASHRREV_I16(const GcnInst& inst);
+    void V_PK_MAD_I16(const GcnInst& inst);
+    void V_CMP_F16(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst);
+    void V_CMP_I16(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst);
 
     // VOP1
     void V_MOV(const GcnInst& inst);
@@ -373,6 +392,7 @@ private:
     template <typename T = IR::U64>
     [[nodiscard]] T GetSrc64(const InstOperand& operand);
     [[nodiscard]] IR::F32 GetSrcMix(const InstOperand& operand);
+    [[nodiscard]] IR::U32 GetSpecialSrcU32(OperandField field);
     template <typename T = IR::U32, bool is_signed = false>
     [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& operand);
     void SetDst(const InstOperand& operand, const IR::U32F32& value);
@@ -394,6 +414,10 @@ private:
     void ExportAlphaToMask(const IR::U32& level);
     IR::U32 ReplicateSampleMask(const IR::U32& mask, u32 log2_samples);
     void LogMissingOpcode(const GcnInst& inst);
+    void LogOperandGap(const GcnInst& inst, std::string_view reason);
+    void EmitVectorAluModified(const GcnInst& inst);
+    [[nodiscard]] IR::U32 ApplySrcSelect(const InstOperand& operand, const IR::U32& value);
+    [[nodiscard]] IR::U32 ReadSrcRegister(const InstOperand& operand);
 
     IR::VectorReg GetScratchVgpr(u32 offset);
 

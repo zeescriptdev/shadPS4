@@ -93,6 +93,7 @@ public:
     void DebugDumpTables(const std::string& dir);
     void DebugProbeIndexBuffer(const Shader::Info& stage);
     void OnFence();
+    void OnGuestCsSync(u32 kind);
 
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;
@@ -139,6 +140,26 @@ private:
     void BindVertexBuffers(const GraphicsPipeline* pipeline);
     void BindIndexBuffer(u32 index_offset = 0, bool is_indirect = false);
 
+    struct DirectDraw {
+        u32 count;
+        u32 instances;
+        u32 first;
+        s32 vertex_offset;
+        u32 first_instance;
+    };
+    enum class IndirectMode : u32 {
+        Indirect,
+        Direct,
+        Skip,
+        IndirectExact,
+    };
+    IndirectMode ReadIndirectArgs(bool is_indexed, VAddr args, u32 stride, u32 max_count,
+                                  VAddr count_address);
+    bool HasPendingTargetClear() const;
+    std::vector<DirectDraw> direct_draws;
+    std::vector<u8> indirect_scratch;
+    u32 indirect_exact_count{};
+
     void ResetBindings(bool is_compute);
 
     void FlushPeriodically();
@@ -149,6 +170,7 @@ private:
 
 private:
     friend class VideoCore::BufferCache;
+    friend class Xray;
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -202,6 +224,16 @@ private:
 
     std::vector<vk::DescriptorImageInfo> image_infos;
     using TableKey = std::tuple<u64, u64, u32, u32, u32, u32, u32, u32, u32>;
+    struct TableSlot {
+        VideoCore::ImageId image_id{};
+        u64 image_uid{};
+        VAddr image_begin{};
+        VAddr image_end{};
+        VAddr desc_begin{};
+        VAddr desc_end{};
+        vk::ImageView view{};
+        vk::ImageLayout layout{vk::ImageLayout::eGeneral};
+    };
     struct ResolvedTable {
         vk::DescriptorSet set{};
         u32 count{};
@@ -220,7 +252,22 @@ private:
         u64 dirty_position{};
         std::unique_ptr<VideoCore::Buffer> data;
         u64 data_generation{~0ull};
+        std::vector<TableSlot> slots;
+        std::vector<u32> records;
+        std::tuple<u32, bool, u32> representative{};
+        bool slots_valid{};
     };
+    enum class TableUpdate : u32 {
+        Full,
+        Kept,
+        Rewrite,
+    };
+    TableSlot MakeTableSlot(ImageBinding& entry);
+    TableUpdate UpdateTableSlots(const Shader::Info& stage,
+                                 const Shader::ImageResource& image_desc, ResolvedTable& resolved,
+                                 const AmdGpu::Image& representative, u32 extent);
+    void IndexTableSlots(ResolvedTable& resolved);
+    std::unique_ptr<VideoCore::Buffer> AcquireTableRecords(u64 bytes);
     struct PendingTableFree {
         u64 tick;
         u32 count;
@@ -233,6 +280,12 @@ private:
         std::unique_ptr<VideoCore::Buffer> buffer;
     };
     std::deque<PendingTableBuffer> pending_table_buffers;
+    std::vector<std::unique_ptr<VideoCore::Buffer>> free_table_buffers;
+    std::vector<std::pair<VAddr, VAddr>> table_events;
+    std::vector<u64> table_layout_uids;
+    std::vector<VideoCore::ImageId> table_dirty_ids;
+    std::vector<u8> table_redo;
+    std::vector<u32> table_redo_list;
     std::vector<ImageBinding> table_entries;
     std::vector<vk::DescriptorImageInfo> table_infos;
     boost::container::small_vector<vk::DescriptorSet, 4> table_sets;
@@ -254,6 +307,10 @@ private:
 
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+    bool cs_sync_pending{};
+    bool cs_dispatched_since_sync{};
+
+    void ApplyGuestCsSync();
 };
 
 } // namespace Vulkan

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -36,6 +37,13 @@ namespace VideoCore {
 
 class BufferCache;
 class PageManager;
+
+struct GpuHashStats {
+    std::atomic<u64> deferred{};
+    std::atomic<u64> dropped{};
+    std::atomic<u64> resolved{};
+    std::atomic<u64> immediate{};
+};
 
 class TextureCache {
     static constexpr s64 DEFAULT_PRESSURE_GC_MEMORY = 1_GB + 512_MB;
@@ -146,16 +154,31 @@ public:
     }
 
     [[nodiscard]] u64 EventPosition() const noexcept {
-        return event_base + event_log.size();
+        return event_end.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] u64 EventBase() const noexcept {
-        return event_base;
+    [[nodiscard]] bool CollectEvents(u64& position, VAddr lo, VAddr hi,
+                                     std::vector<std::pair<VAddr, VAddr>>& out) {
+        if (position == EventPosition()) {
+            return true;
+        }
+        std::scoped_lock lk{event_mutex};
+        if (position < event_base) {
+            return false;
+        }
+        for (size_t i = position - event_base; i < event_log.size(); ++i) {
+            const auto& [begin, end] = event_log[i];
+            if (begin < hi && end > lo) {
+                out.emplace_back(begin, end);
+            }
+        }
+        position = event_base + event_log.size();
+        return true;
     }
 
-    [[nodiscard]] std::pair<VAddr, VAddr> EventAt(u64 position) const {
-        return event_log[position - event_base];
-    }
+    [[nodiscard]] static bool LazyGpuHashEnabled();
+
+    static inline GpuHashStats gpu_hash_stats;
 
     [[nodiscard]] u64 Epoch() const noexcept {
         return epoch.load(std::memory_order_relaxed);
@@ -231,6 +254,10 @@ public:
         auto& image = slot_images[id];
         TouchImage(image);
         return image;
+    }
+
+    [[nodiscard]] Image* PeekImage(ImageId id) {
+        return id && slot_images.IsAllocated(id) ? &slot_images[id] : nullptr;
     }
 
     /// Retrieves the image view with the specified id.
@@ -461,6 +488,8 @@ private:
     absl::flat_hash_map<u64, SamplerId> samplers;
     absl::flat_hash_set<ImageId> download_images;
     u64 total_used_memory = 0;
+    bool gc_image_mode = true;
+    std::chrono::steady_clock::time_point gc_usage_queried{};
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
@@ -482,13 +511,17 @@ private:
     std::vector<ImageId> gpu_dirty_log;
     std::vector<std::pair<VAddr, VAddr>> event_log;
     u64 event_base{0};
+    std::atomic<u64> event_end{0};
+    std::mutex event_mutex;
 
     void LogEvent(VAddr begin, VAddr end) {
+        std::scoped_lock lk{event_mutex};
         if (event_log.size() >= (1u << 16)) {
             event_base += event_log.size();
             event_log.clear();
         }
         event_log.emplace_back(begin, end);
+        event_end.store(event_base + event_log.size(), std::memory_order_release);
     }
     u64 gpu_dirty_base{0};
     Common::LRUCache<Image> image_lru_cache;

@@ -88,6 +88,10 @@ ImageInfo::ImageInfo(const AmdGpu::ColorBuffer& buffer, AmdGpu::CbDbExtent hint)
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
     alt_tile = Libraries::Kernel::sceKernelIsNeoMode() && buffer.info.alt_tile_mode;
+    if (alt_tile) {
+        bank_swizzle = buffer.GetBankSwizzle();
+        guest_address &= ~(VAddr{bank_swizzle} << AmdGpu::ALT_BANK_SWIZZLE_SHIFT);
+    }
 }
 
 ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr htile_address,
@@ -171,6 +175,7 @@ ImageInfo::ImageInfo(const AmdGpu::Image& sharp, const Shader::ImageResource& de
     if (image.alt_tile_mode) {
         bank_swizzle = sharp.GetBankSwizzle();
         alt_tile = Libraries::Kernel::sceKernelIsNeoMode();
+        guest_address &= ~(VAddr{bank_swizzle} << AmdGpu::ALT_BANK_SWIZZLE_SHIFT);
     }
     UpdateSize();
 }
