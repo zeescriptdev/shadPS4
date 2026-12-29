@@ -6,7 +6,7 @@
 
 namespace Shader::Gcn {
 
-constexpr std::array<InstFormat, 45> InstructionFormatSOP2 = {{
+constexpr std::array<InstFormat, 53> InstructionFormatSOP2 = {{
     // 0 = S_ADD_U32
     {InstClass::ScalarArith, InstCategory::ScalarALU, 2, 1, ScalarType::Uint32, ScalarType::Uint32},
     // 1 = S_SUB_U32
@@ -126,6 +126,14 @@ constexpr std::array<InstFormat, 45> InstructionFormatSOP2 = {{
      ScalarType::Undefined},
     // 44 = S_ABSDIFF_I32
     {InstClass::ScalarAbs, InstCategory::ScalarALU, 2, 1, ScalarType::Sint32, ScalarType::Sint32},
+    {},
+    {InstClass::ScalarArith, InstCategory::ScalarALU, 2, 1, ScalarType::Uint32, ScalarType::Uint32},
+    {InstClass::ScalarArith, InstCategory::ScalarALU, 2, 1, ScalarType::Uint32, ScalarType::Uint32},
+    {InstClass::ScalarArith, InstCategory::ScalarALU, 2, 1, ScalarType::Uint32, ScalarType::Uint32},
+    {InstClass::ScalarArith, InstCategory::ScalarALU, 2, 1, ScalarType::Uint32, ScalarType::Uint32},
+    {InstClass::ScalarArith, InstCategory::ScalarALU, 2, 1, ScalarType::Uint32, ScalarType::Uint32},
+    {InstClass::ScalarArith, InstCategory::ScalarALU, 2, 1, ScalarType::Uint32, ScalarType::Uint32},
+    {InstClass::ScalarArith, InstCategory::ScalarALU, 2, 1, ScalarType::Uint32, ScalarType::Uint32},
 }};
 
 constexpr std::array<InstFormat, 22> InstructionFormatSOPK = {{
@@ -476,7 +484,7 @@ constexpr std::array<InstFormat, 32> InstructionFormatSMRD = {{
      ScalarType::Undefined},
 }};
 
-constexpr std::array<InstFormat, 59> InstructionFormatVOP2 = {{
+constexpr std::array<InstFormat, 60> InstructionFormatVOP2 = {{
     // 0 = V_CNDMASK_B32
     {InstClass::VectorThreadMask, InstCategory::VectorALU, 2, 1, ScalarType::Uint32,
      ScalarType::Uint32},
@@ -625,7 +633,8 @@ constexpr std::array<InstFormat, 59> InstructionFormatVOP2 = {{
     // 51 = V_SUB_F16
     {InstClass::VectorFpArith16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
      ScalarType::Float16},
-    {},
+    {InstClass::VectorFpArith16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
     // 53 = V_MUL_F16
     {InstClass::VectorFpArith16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
      ScalarType::Float16},
@@ -636,6 +645,8 @@ constexpr std::array<InstFormat, 59> InstructionFormatVOP2 = {{
     {InstClass::VectorFpArith16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
      ScalarType::Float16},
     // 58 = V_MIN_F16
+    {InstClass::VectorFpArith16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
     {InstClass::VectorFpArith16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
      ScalarType::Float16},
 }};
@@ -1098,12 +1109,18 @@ constexpr std::array<InstFormat, 883> InstructionFormatVOP3 = {
      // 152 = V_CMPX_CLASS_F32
      {InstClass::VectorFpCmp32, InstCategory::VectorALU, 2, 1, ScalarType::Float32,
       ScalarType::Float32},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+      ScalarType::Sint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+      ScalarType::Sint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+      ScalarType::Sint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+      ScalarType::Sint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+      ScalarType::Sint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+      ScalarType::Sint16},
      {},
      // 160 = V_CMP_F_I64
      {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Sint64,
@@ -1132,13 +1149,19 @@ constexpr std::array<InstFormat, 883> InstructionFormatVOP3 = {
      // 168 = V_CMP_CLASS_F64
      {InstClass::VectorFpCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Float64,
       ScalarType::Float64},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {},
      // 176 = V_CMPX_F_I64
      {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Sint64,
       ScalarType::Sint64},
@@ -1166,12 +1189,18 @@ constexpr std::array<InstFormat, 883> InstructionFormatVOP3 = {
      // 184 = V_CMPX_CLASS_F64
      {InstClass::VectorFpCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Float64,
       ScalarType::Float64},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+      ScalarType::Uint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+      ScalarType::Uint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+      ScalarType::Uint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+      ScalarType::Uint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+      ScalarType::Uint16},
+     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+      ScalarType::Uint16},
      {},
      // 192 = V_CMP_F_U32
      {InstClass::VectorIntCmp32, InstCategory::VectorALU, 2, 1, ScalarType::Uint32,
@@ -1245,14 +1274,22 @@ constexpr std::array<InstFormat, 883> InstructionFormatVOP3 = {
      // 215 = V_CMPX_T_U32
      {InstClass::VectorIntCmp32, InstCategory::VectorALU, 2, 1, ScalarType::Uint32,
       ScalarType::Uint32},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
      // 224 = V_CMP_F_U64
      {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Uint64,
       ScalarType::Uint64},
@@ -1277,14 +1314,22 @@ constexpr std::array<InstFormat, 883> InstructionFormatVOP3 = {
      // 231 = V_CMP_T_U64
      {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Uint64,
       ScalarType::Uint64},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
      // 240 = V_CMPX_F_U64
      {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Uint64,
       ScalarType::Uint64},
@@ -1309,14 +1354,22 @@ constexpr std::array<InstFormat, 883> InstructionFormatVOP3 = {
      // 247 = V_CMPX_T_U64
      {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Uint64,
       ScalarType::Uint64},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
-     {},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
+     {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+      ScalarType::Float16},
      // 256 = V_CNDMASK_B32
      {InstClass::VectorThreadMask, InstCategory::VectorALU, 3, 1, ScalarType::Uint32,
       ScalarType::Uint32},
@@ -2196,8 +2249,8 @@ constexpr std::array<InstFormat, 883> InstructionFormatVOP3 = {
      // 782 = V_SUB_NC_I16
      {InstClass::VectorIntArith16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
       ScalarType::Sint16},
-     {},
-     // 784 = V_SUB_CO_U32
+     {InstClass::VectorIntArith32, InstCategory::VectorALU, 2, 1, ScalarType::Uint32,
+      ScalarType::Uint32},
      {InstClass::VectorIntArith32, InstCategory::VectorALU, 2, 1, ScalarType::Uint32,
       ScalarType::Uint32},
      {},
@@ -2608,7 +2661,7 @@ constexpr std::array<InstFormat, 86> InstructionFormatVOP1 = {{
      ScalarType::Float16},
 }};
 
-constexpr std::array<InstFormat, 248> InstructionFormatVOPC = {{
+constexpr std::array<InstFormat, 256> InstructionFormatVOPC = {{
     // 0 = V_CMP_F_F32
     {InstClass::VectorFpCmp32, InstCategory::VectorALU, 2, 1, ScalarType::Float32,
      ScalarType::Float32},
@@ -3066,12 +3119,18 @@ constexpr std::array<InstFormat, 248> InstructionFormatVOPC = {{
     // 152 = V_CMPX_CLASS_F32
     {InstClass::VectorFpCmp32, InstCategory::VectorALU, 2, 1, ScalarType::Float32,
      ScalarType::Float32},
-    {},
-    {},
-    {},
-    {},
-    {},
-    {},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+     ScalarType::Sint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+     ScalarType::Sint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+     ScalarType::Sint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+     ScalarType::Sint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+     ScalarType::Sint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Sint16,
+     ScalarType::Sint16},
     {},
     // 160 = V_CMP_F_I64
     {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Sint64,
@@ -3100,7 +3159,8 @@ constexpr std::array<InstFormat, 248> InstructionFormatVOPC = {{
     // 168 = V_CMP_CLASS_F64
     {InstClass::VectorFpCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Float64,
      ScalarType::Float64},
-    {},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
     // 170 = V_CMP_EQ_U16
     {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
      ScalarType::Uint16},
@@ -3144,12 +3204,18 @@ constexpr std::array<InstFormat, 248> InstructionFormatVOPC = {{
     // 184 = V_CMPX_CLASS_F64
     {InstClass::VectorFpCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Float64,
      ScalarType::Float64},
-    {},
-    {},
-    {},
-    {},
-    {},
-    {},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
+    {InstClass::VectorIntCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Uint16,
+     ScalarType::Uint16},
     {},
     // 192 = V_CMP_F_U32
     {InstClass::VectorIntCmp32, InstCategory::VectorALU, 2, 1, ScalarType::Uint32,
@@ -3223,14 +3289,22 @@ constexpr std::array<InstFormat, 248> InstructionFormatVOPC = {{
     // 215 = V_CMPX_T_U32
     {InstClass::VectorIntCmp32, InstCategory::VectorALU, 2, 1, ScalarType::Uint32,
      ScalarType::Uint32},
-    {},
-    {},
-    {},
-    {},
-    {},
-    {},
-    {},
-    {},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
     // 224 = V_CMP_F_U64
     {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Uint64,
      ScalarType::Uint64},
@@ -3255,14 +3329,22 @@ constexpr std::array<InstFormat, 248> InstructionFormatVOPC = {{
     // 231 = V_CMP_T_U64
     {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Uint64,
      ScalarType::Uint64},
-    {},
-    {},
-    {},
-    {},
-    {},
-    {},
-    {},
-    {},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
     // 240 = V_CMPX_F_U64
     {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Uint64,
      ScalarType::Uint64},
@@ -3287,6 +3369,22 @@ constexpr std::array<InstFormat, 248> InstructionFormatVOPC = {{
     // 247 = V_CMPX_T_U64
     {InstClass::VectorIntCmp64, InstCategory::VectorALU, 2, 1, ScalarType::Uint64,
      ScalarType::Uint64},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
+    {InstClass::VectorFpCmp16, InstCategory::VectorALU, 2, 1, ScalarType::Float16,
+     ScalarType::Float16},
 }};
 
 constexpr std::array<InstFormat, 3> InstructionFormatVINTRP = {{
@@ -4369,42 +4467,50 @@ constexpr std::array<InstFormat, 1> InstructionFormatEXP = {{
     {InstClass::Exp, InstCategory::Export, 4, 1, ScalarType::Float32, ScalarType::Any},
 }};
 
+template <size_t N>
+static InstFormat LookupFormat(const std::array<InstFormat, N>& table, uint32_t opcode) {
+    if (opcode >= table.size()) {
+        return {};
+    }
+    return table[opcode];
+}
+
 InstFormat InstructionFormat(InstEncoding encoding, uint32_t opcode) {
     switch (encoding) {
     case InstEncoding::SOP1:
-        return InstructionFormatSOP1[opcode];
+        return LookupFormat(InstructionFormatSOP1, opcode);
     case InstEncoding::SOPP:
-        return InstructionFormatSOPP[opcode];
+        return LookupFormat(InstructionFormatSOPP, opcode);
     case InstEncoding::SOPC:
-        return InstructionFormatSOPC[opcode];
+        return LookupFormat(InstructionFormatSOPC, opcode);
     case InstEncoding::VOP1:
-        return InstructionFormatVOP1[opcode];
+        return LookupFormat(InstructionFormatVOP1, opcode);
     case InstEncoding::VOPC:
-        return InstructionFormatVOPC[opcode];
+        return LookupFormat(InstructionFormatVOPC, opcode);
     case InstEncoding::VOP3:
-        return InstructionFormatVOP3[opcode];
+        return LookupFormat(InstructionFormatVOP3, opcode);
     case InstEncoding::VOP3P:
-        return InstructionFormatVOP3P[opcode];
+        return LookupFormat(InstructionFormatVOP3P, opcode);
     case InstEncoding::EXP:
-        return InstructionFormatEXP[opcode];
+        return LookupFormat(InstructionFormatEXP, opcode);
     case InstEncoding::VINTRP:
-        return InstructionFormatVINTRP[opcode];
+        return LookupFormat(InstructionFormatVINTRP, opcode);
     case InstEncoding::DS:
-        return InstructionFormatDS[opcode];
+        return LookupFormat(InstructionFormatDS, opcode);
     case InstEncoding::MUBUF:
-        return InstructionFormatMUBUF[opcode];
+        return LookupFormat(InstructionFormatMUBUF, opcode);
     case InstEncoding::MTBUF:
-        return InstructionFormatMTBUF[opcode];
+        return LookupFormat(InstructionFormatMTBUF, opcode);
     case InstEncoding::MIMG:
-        return InstructionFormatMIMG[opcode];
+        return LookupFormat(InstructionFormatMIMG, opcode);
     case InstEncoding::SMRD:
-        return InstructionFormatSMRD[opcode];
+        return LookupFormat(InstructionFormatSMRD, opcode);
     case InstEncoding::SOPK:
-        return InstructionFormatSOPK[opcode];
+        return LookupFormat(InstructionFormatSOPK, opcode);
     case InstEncoding::SOP2:
-        return InstructionFormatSOP2[opcode];
+        return LookupFormat(InstructionFormatSOP2, opcode);
     case InstEncoding::VOP2:
-        return InstructionFormatVOP2[opcode];
+        return LookupFormat(InstructionFormatVOP2, opcode);
     default:
         UNREACHABLE();
     }

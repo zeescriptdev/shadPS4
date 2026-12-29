@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "video_core/dbg_prof.h"
+
+namespace Vulkan {
+void DebugGuestFrame();
+}
+using Vulkan::DebugGuestFrame;
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
@@ -310,6 +315,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
                     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                    DebugGuestFrame();
                     break;
                 }
                 case PM4CmdNop::PayloadType::DebugMarkerPush: {
@@ -703,6 +709,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 LOG_DEBUG(Render, "Encountered EventWrite: event_type = {}, event_index = {}",
                           magic_enum::enum_name(event->event_type.Value()),
                           magic_enum::enum_name(event->event_index.Value()));
+                if (rasterizer) {
+                    const auto type = event->event_type.Value();
+                    if (type == EventType::CsPartialFlush) {
+                        rasterizer->OnGuestCsSync(0);
+                    } else if (type == EventType::CacheFlush || type == EventType::CacheFlushTs ||
+                               type == EventType::CacheFlushAndInvEvent ||
+                               type == EventType::CacheFlushAndInvTsEvent) {
+                        rasterizer->OnGuestCsSync(1);
+                    }
+                }
                 if (event->event_type.Value() == EventType::SoVgtStreamoutFlush) {
                     // TODO: handle proper synchronization, for now signal that update is done
                     // immediately
@@ -712,6 +728,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                         u64* results = event->Address<u64*>();
+                        DbgProf::FrameLog::Zpass(reinterpret_cast<u64>(results));
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
                         }
@@ -724,6 +741,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
                 if (rasterizer) {
                     rasterizer->OnFence();
+                    rasterizer->OnGuestCsSync(3);
                 }
                 event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
                     auto* memory = Core::Memory::Instance();
@@ -743,6 +761,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
                 if (rasterizer) {
                     rasterizer->OnFence();
+                    rasterizer->OnGuestCsSync(3);
                 }
                 event_eop->SignalFence(
                     [](void* address, u64 data, u32 num_bytes) {
@@ -827,7 +846,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 break;
             }
             case PM4ItOpcode::AcquireMem: {
-                // const auto* acquire_mem = reinterpret_cast<PM4CmdAcquireMem*>(header);
+                if (rasterizer) {
+                    rasterizer->OnGuestCsSync(2);
+                }
                 break;
             }
             case PM4ItOpcode::Rewind: {
@@ -1102,6 +1123,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::AcquireMem: {
+            if (rasterizer) {
+                rasterizer->OnGuestCsSync(2);
+            }
             break;
         }
         case PM4ItOpcode::Rewind: {
@@ -1219,6 +1243,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
             if (rasterizer) {
                 rasterizer->OnFence();
+                rasterizer->OnGuestCsSync(3);
             }
             release_mem->SignalFence(
                 [pipe_id = queue.pipe_id] {
@@ -1230,7 +1255,17 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::EventWrite: {
-            // const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+            const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+            if (rasterizer) {
+                const auto type = event->event_type.Value();
+                if (type == EventType::CsPartialFlush) {
+                    rasterizer->OnGuestCsSync(0);
+                } else if (type == EventType::CacheFlush || type == EventType::CacheFlushTs ||
+                           type == EventType::CacheFlushAndInvEvent ||
+                           type == EventType::CacheFlushAndInvTsEvent) {
+                    rasterizer->OnGuestCsSync(1);
+                }
+            }
             break;
         }
         case PM4ItOpcode::GetLodStats: {

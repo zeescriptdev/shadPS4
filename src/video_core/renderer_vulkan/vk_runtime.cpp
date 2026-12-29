@@ -209,6 +209,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                      vk::AccessFlagBits2::eTransferRead);
     }
 
+    dst->ResolveDeferredGpuHash();
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -334,6 +335,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
                      vk::ImageLayout::eTransferDstOptimal, regions);
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+    dst->ResolveDeferredGpuHash();
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -408,6 +410,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                              vk::ImageLayout::eTransferDstOptimal, buffer_copies);
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+    dst->ResolveDeferredGpuHash();
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -460,6 +463,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
                      vk::ImageLayout::eTransferDstOptimal, image_copy);
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+    dst->ResolveDeferredGpuHash();
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -537,6 +541,7 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
                      vk::ImageLayout::eTransferDstOptimal, region);
 
     dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst->ResolveDeferredGpuHash();
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -628,6 +633,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
     }
 
     dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst->ResolveDeferredGpuHash();
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -654,6 +660,7 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
                            vk_range);
 
     dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst->ResolveDeferredGpuHash();
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
@@ -756,6 +763,11 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
 
     memory_barrier.srcStageMask |= src_stage;
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
+}
+
+void Runtime::AddComputeWriteDependency() {
+    memory_barrier.srcStageMask |= vk::PipelineStageFlagBits2::eComputeShader;
+    memory_barrier.srcAccessMask |= vk::AccessFlagBits2::eShaderWrite;
 }
 
 void Runtime::FlushBarriers() {

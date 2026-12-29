@@ -251,6 +251,18 @@ struct ColorBuffer {
         return info.linear_general ? TileMode::DisplayLinearGeneral : attrib.tile_mode_index;
     }
 
+    u8 GetBankSwizzle() const {
+        const auto tile_mode = GetTileMode();
+        const auto dfmt = GetDataFmt();
+        if (!info.alt_tile_mode || dfmt == DataFormat::FormatInvalid ||
+            !IsMacroTiled(GetArrayMode(tile_mode))) {
+            return 0;
+        }
+        const u32 bpp = NumBitsPerElement(dfmt);
+        const u32 banks = GetAltNumBanks(CalculateMacrotileMode(tile_mode, bpp, NumSamples()));
+        return (Address() >> ALT_BANK_SWIZZLE_SHIFT) & (banks - 1);
+    }
+
     bool IsTiled() const {
         return GetTileMode() != TileMode::DisplayLinearAligned &&
                GetTileMode() != TileMode::DisplayLinearGeneral;

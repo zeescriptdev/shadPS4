@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/dbg_watchdog.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
@@ -21,6 +22,7 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_xray.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
 
@@ -665,9 +667,15 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
+    if (Xray::Active()) {
+        Xray::Get().OnFlipBegin();
+    }
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
     texture_cache.UpdateImage(image_id);
+    if (Xray::enabled) {
+        Xray::Get().OnScanout(image_id);
+    }
 
     Frame* frame = GetRenderFrame();
 
@@ -699,6 +707,18 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     VideoCore::ImageViewInfo view_info{};
     view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
+    {
+        static std::atomic<u32> logged_format{0xffffffffu};
+        const u32 pf = static_cast<u32>(attribute.attrib.pixel_format);
+        if (logged_format.exchange(pf) != pf) {
+            LOG_WARNING(Render_Vulkan,
+                        "VideoOut frame: pixel_format={:#x} view_format={} srgb_input={} hdr={}",
+                        pf, vk::to_string(view_info.format),
+                        attribute.attrib.pixel_format ==
+                            Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb,
+                        frame->is_hdr);
+        }
+    }
     // Exclude alpha from output frame to avoid blending with UI.
     view_info.mapping.a = AmdGpu::CompSwizzle::One;
 
@@ -742,6 +762,24 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
+
+    {
+        const std::array<u32, 6> display_state{image_size.width,
+                                               image_size.height,
+                                               frame->width,
+                                               frame->height,
+                                               DebugState.is_using_fsr ? 1u : 0u,
+                                               DebugState.is_using_fsr && fsr_settings.use_rcas
+                                                   ? 1u
+                                                   : 0u};
+        static std::array<u32, 6> logged_state{};
+        if (display_state != logged_state) {
+            logged_state = display_state;
+            LOG_WARNING(Render_Vulkan, "Display: frame={}x{} output={}x{} fsr={} rcas={}",
+                        display_state[0], display_state[1], display_state[2], display_state[3],
+                        display_state[4], display_state[5]);
+        }
+    }
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
@@ -844,6 +882,7 @@ void DebugCountFlip();
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     if (is_game_frame) {
+        DbgWatchdog::Mark(DbgWatchdog::Slot::Flip, "flip");
         DebugCountFlip();
     }
     // Free the frame for reuse
@@ -970,17 +1009,19 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                 }
 
                 ImVec2 contentArea = ImGui::GetContentRegionAvail();
-                SetExpectedGameSize((s32)contentArea.x, (s32)contentArea.y);
+                const ImVec2 fb_scale = ImGui::GetIO().DisplayFramebufferScale;
+                const s32 pixel_width = static_cast<s32>(contentArea.x * fb_scale.x);
+                const s32 pixel_height = static_cast<s32>(contentArea.y * fb_scale.y);
+                SetExpectedGameSize(pixel_width, pixel_height);
 
-                const auto imgRect =
-                    FitImage(game_width, game_height, (s32)contentArea.x, (s32)contentArea.y);
+                const auto imgRect = FitImage(game_width, game_height, pixel_width, pixel_height);
                 ImVec2 offset{
-                    static_cast<float>(imgRect.offset.x),
-                    static_cast<float>(imgRect.offset.y),
+                    static_cast<float>(imgRect.offset.x) / fb_scale.x,
+                    static_cast<float>(imgRect.offset.y) / fb_scale.y,
                 };
                 ImVec2 size{
-                    static_cast<float>(imgRect.extent.width),
-                    static_cast<float>(imgRect.extent.height),
+                    static_cast<float>(imgRect.extent.width) / fb_scale.x,
+                    static_cast<float>(imgRect.extent.height) / fb_scale.y,
                 };
 
                 ImGui::SetCursorPos(ImGui::GetCursorStartPos() + offset);
@@ -1080,11 +1121,14 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
     // Present to swapchain.
     {
+        DbgWatchdog::Mark(DbgWatchdog::Slot::Present, "present:lock");
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
+        DbgWatchdog::Mark(DbgWatchdog::Slot::Present, "present:call");
         if (!swapchain.Present()) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
     }
+    DbgWatchdog::Mark(DbgWatchdog::Slot::Present, "present:done");
 
     free_frame();
     if (!is_reusing_frame && is_game_frame) {
@@ -1096,6 +1140,7 @@ Frame* Presenter::GetRenderFrame() {
     // Wait for free presentation frames
     Frame* frame;
     {
+        DbgWatchdog::Mark(DbgWatchdog::Slot::Present, "frame:wait");
         std::unique_lock lock{free_mutex};
         free_cv.wait(lock, [this] { return !free_queue.empty(); });
         LOG_DEBUG(Render_Vulkan, "Got render frame, remaining {}", free_queue.size() - 1);
@@ -1123,6 +1168,7 @@ Frame* Presenter::GetRenderFrame() {
         }
     }
 
+    DbgWatchdog::Mark(DbgWatchdog::Slot::Present, "frame:got");
     if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
         frame->is_hdr != swapchain.GetHDR()) {
         RecreateFrame(frame, expected_frame_width, expected_frame_height);

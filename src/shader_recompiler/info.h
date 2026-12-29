@@ -188,6 +188,7 @@ struct Info : InfoPersistent {
     bool stores_tess_level_outer{};
     bool stores_tess_level_inner{};
     bool translation_failed{};
+    std::vector<std::string> suspect_reasons;
     bool has_movrel{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
@@ -238,6 +239,12 @@ struct Info : InfoPersistent {
             if (image.descriptor_count != 0) {
                 RefreshImageDescriptorTable(image);
             }
+        }
+    }
+
+    void MarkSuspect(std::string reason) {
+        if (std::ranges::find(suspect_reasons, reason) == suspect_reasons.end()) {
+            suspect_reasons.push_back(std::move(reason));
         }
     }
 

@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <mutex>
+#include <set>
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "core/libraries/kernel/process.h"
 #include "shader_recompiler/frontend/decode.h"
 
@@ -93,7 +96,9 @@ bool HasAdditionalLiteral(InstEncoding encoding, Opcode opcode) {
         return opcode == Opcode::S_SETREG_IMM32_B32;
     }
     case InstEncoding::VOP2: {
-        return opcode == Opcode::V_MADMK_F32 || opcode == Opcode::V_MADAK_F32;
+        const u32 op = static_cast<u32>(opcode) - static_cast<u32>(OpcodeMap::OP_MAP_VOP2);
+        return opcode == Opcode::V_MADMK_F32 || opcode == Opcode::V_MADAK_F32 || op == 55 ||
+               op == 56;
     }
     default:
         return false;
@@ -236,7 +241,7 @@ uint32_t GcnDecodeContext::mapEncodingOp(InstEncoding encoding, Opcode opcode) {
     // Map from uniform opcode to encoding specific opcode.
     uint32_t encodingOp = 0;
     if (encoding == InstEncoding::VOP3) {
-        if (opcode >= Opcode::V_CMP_F_F32 && opcode <= Opcode::V_CMPX_T_U64) {
+        if (opcode >= Opcode::V_CMP_F_F32 && opcode <= Opcode::V_CMPX_TRU_F16) {
             uint32_t op =
                 static_cast<uint32_t>(opcode) - static_cast<uint32_t>(OpcodeMap::OP_MAP_VOPC);
             encodingOp = op + static_cast<uint32_t>(OpMapVOP3VOPX::VOP3_TO_VOPC);
@@ -264,15 +269,27 @@ void GcnDecodeContext::updateInstructionMeta(InstEncoding encoding) {
     uint32_t encodingOp = mapEncodingOp(encoding, m_instruction.opcode);
     InstFormat instFormat = InstructionFormat(encoding, encodingOp);
 
-    ASSERT_MSG(instFormat.src_type != ScalarType::Undefined &&
-                   instFormat.dst_type != ScalarType::Undefined,
-               "Instruction format table incomplete for opcode {} ({}, encoding = 0x{:x})",
-               magic_enum::enum_name(m_instruction.opcode), u32(m_instruction.opcode),
-               u32(encoding));
+    if (instFormat.src_type == ScalarType::Undefined ||
+        instFormat.dst_type == ScalarType::Undefined) {
+        ASSERT_MSG(ShaderGapContinue(),
+                   "Instruction format table incomplete for opcode {} ({}, encoding = 0x{:x}, "
+                   "encoding op = {})",
+                   magic_enum::enum_name(m_instruction.opcode), u32(m_instruction.opcode),
+                   u32(encoding), encodingOp);
+        static std::mutex mutex;
+        static std::set<std::pair<u32, u32>> seen;
+        std::scoped_lock lock{mutex};
+        if (seen.emplace(u32(encoding), encodingOp).second) {
+            LOG_ERROR(Render_Recompiler, "ShaderGap: undecodable instruction encoding {:#x} op {}",
+                      u32(encoding), encodingOp);
+        }
+        instFormat = {};
+    }
 
     m_instruction.inst_class = instFormat.inst_class;
     m_instruction.category = instFormat.inst_category;
     m_instruction.encoding = encoding;
+    m_instruction.encoding_op = encodingOp;
     m_instruction.src_count = instFormat.src_count;
     m_instruction.length = getEncodingLength(encoding);
 
@@ -532,14 +549,7 @@ void GcnDecodeContext::decodeDataParallelPrimitive(InstEncoding encoding, GcnCod
             m_instruction.src[1].input_modifier.neg = true;
         }
 
-        auto op = dpp.GetOperation();
-        LOG_ERROR(
-            Render_Recompiler,
-            "unhandled DPP operation: {} ({:#x}), value {}, bc {}, row_mask {:#b}, bank_mask {:#b}",
-            magic_enum::enum_name(op.op), u32(op.op), op.value, bool(dpp.bc), u8(dpp.row_mask),
-            u8(dpp.bank_mask));
-
-        m_instruction.src[0].dpp = op;
+        m_instruction.src[0].dpp = dpp.GetOperation();
     }
 }
 
@@ -740,7 +750,7 @@ void GcnDecodeContext::decodeInstructionVOP3(uint64_t hexInstruction) {
     u32 src2 = bit::extract(hexInstruction, 58, 50);
 
     if (op >= static_cast<u32>(OpcodeVOP3::V_CMP_F_F32) &&
-        op <= static_cast<u32>(OpcodeVOP3::V_CMPX_T_U64)) {
+        op <= static_cast<u32>(OpcodeVOP3::V_CMPX_TRU_F16)) {
         // Map from VOP3 to VOPC
         u32 vopcOp = op - static_cast<u32>(OpMapVOP3VOPX::VOP3_TO_VOPC);
         m_instruction.opcode =
@@ -780,7 +790,7 @@ void GcnDecodeContext::decodeInstructionVOP3(uint64_t hexInstruction) {
         m_instruction.dst[1].type = ScalarType::Uint64;
         m_instruction.dst[1].code = sdst;
     } else {
-        if (vop3Op >= OpcodeVOP3::V_CMP_F_F32 && vop3Op <= OpcodeVOP3::V_CMPX_T_U64) {
+        if (vop3Op >= OpcodeVOP3::V_CMP_F_F32 && vop3Op <= OpcodeVOP3::V_CMPX_TRU_F16) {
             m_instruction.dst[1].field = getOperandField(vdst);
             m_instruction.dst[1].type = ScalarType::Uint64;
             m_instruction.dst[1].code = vdst;

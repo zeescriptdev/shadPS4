@@ -117,6 +117,7 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
 
     ::Core::Devtools::Layer::SetupSettings();
     Sdl::Init(window.GetSDLWindow());
+    Sdl::OnResize();
 
     const Vulkan::InitInfo vk_info{
         .instance = instance.GetInstance(),
@@ -142,7 +143,8 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
     dock_id = ImHashStr(label);
 
     if (const auto dpi = SDL_GetWindowDisplayScale(window.GetSDLWindow()); dpi > 0.0f) {
-        GetIO().FontGlobalScale *= dpi;
+        const float density = SDL_GetWindowPixelDensity(window.GetSDLWindow());
+        GetIO().FontGlobalScale *= density > 0.0f ? dpi / density : dpi;
     }
 
     std::at_quick_exit([] { SaveIniSettingsToDisk(GetIO().IniFilename); });

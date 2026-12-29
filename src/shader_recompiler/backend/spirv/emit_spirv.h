@@ -3,12 +3,16 @@
 
 #pragma once
 
+#include <string>
 #include <vector>
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 
 namespace Shader::Backend::SPIRV {
+
+[[nodiscard]] u32 LoopBudget();
+[[nodiscard]] std::string LoopKeySuffix();
 
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
                                          const IR::Program& program, Bindings& binding);

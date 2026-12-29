@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <stdexcept>
+#include <string>
+
 #include "common/logging/log.h"
 
 // Sometimes we want to try to continue even after hitting an assert.
@@ -20,13 +23,40 @@ void assert_fail_impl();
 #define SHAD_NO_INLINE __attribute__((cold, noinline))
 #endif
 
+namespace Common {
+
+class AssertError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class AssertThrowScope {
+public:
+    explicit AssertThrowScope(bool enable = true);
+    ~AssertThrowScope();
+
+    AssertThrowScope(const AssertThrowScope&) = delete;
+    AssertThrowScope& operator=(const AssertThrowScope&) = delete;
+
+    static bool IsActive();
+
+private:
+    bool previous;
+};
+
+}
+
 namespace Common::Detail {
+
+void CaptureAssertMessage(const char* file, int line, fmt::string_view format,
+                          fmt::format_args args);
 
 template <typename... Args>
 SHAD_NO_INLINE void AssertFail(const char* file, int line, const char* func,
                                fmt::format_string<Args...> format, Args... args) {
     Common::Log::VLog(Common::Log::Class::Debug, Common::Log::Level::Critical, file, line, func,
                       format, fmt::make_format_args(args...));
+    CaptureAssertMessage(file, line, format, fmt::make_format_args(args...));
     assert_fail_impl();
 }
 
@@ -35,6 +65,7 @@ template <typename... Args>
                                                  fmt::format_string<Args...> format, Args... args) {
     Common::Log::VLog(Common::Log::Class::Debug, Common::Log::Level::Critical, file, line, func,
                       format, fmt::make_format_args(args...));
+    CaptureAssertMessage(file, line, format, fmt::make_format_args(args...));
     unreachable_impl();
 }
 

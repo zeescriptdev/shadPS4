@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/vk_breadcrumb.h"
 #include "video_core/dbg_prof.h"
 #include "common/assert.h"
+#include "common/dbg_watchdog.h"
 #include "common/debug.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
@@ -132,7 +134,9 @@ void Scheduler::Wait(u64 tick) {
         SubmitInfo info{};
         Flush(info);
     }
+    DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "sched:wait");
     work_semaphore.Wait(tick);
+    DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "sched:waited");
 }
 
 void Scheduler::PopPendingOperations() {
@@ -191,6 +195,7 @@ void Scheduler::EndSession() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+    DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "submit:lock");
     std::scoped_lock lk{submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
 
@@ -245,14 +250,17 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     };
 
     ImGui::Core::TextureManager::Submit();
+    DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "submit:queue");
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit; {}",
+               Breadcrumb::Describe());
 
     work_semaphore.Refresh();
     BeginSession();
 
     // Apply pending operations
     PopPendingOperations();
+    DbgWatchdog::Mark(DbgWatchdog::Slot::Gpu, "submit:done");
 }
 
 void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {

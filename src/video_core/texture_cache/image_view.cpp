@@ -10,9 +10,60 @@
 #include "video_core/texture_cache/image_view.h"
 #include "vulkan/vulkan.hpp"
 
+#include <map>
+#include <mutex>
+#include <tuple>
+
 #include <magic_enum/magic_enum.hpp>
 
 namespace VideoCore {
+
+static void ClampViewRange(ImageViewInfo& info, const Image& image) {
+    const u32 image_levels = std::max<u32>(image.info.resources.levels, 1);
+    const u32 image_layers = std::max<u32>(image.info.resources.layers, 1);
+    auto& range = info.range;
+    const u32 req_base_level = range.base.level;
+    const u32 req_levels = range.extent.levels;
+    const u32 req_base_layer = range.base.layer;
+    const u32 req_layers = range.extent.layers;
+
+    u32 base_level = std::min<u32>(req_base_level, image_levels - 1);
+    u32 levels = std::clamp<u32>(req_levels, 1, image_levels - base_level);
+    u32 base_layer = req_base_layer;
+    u32 layers = req_layers;
+    if (image.info.type != AmdGpu::ImageType::Color3D) {
+        base_layer = std::min<u32>(req_base_layer, image_layers - 1);
+        layers = std::clamp<u32>(req_layers, 1, image_layers - base_layer);
+    }
+    if (base_level == req_base_level && levels == req_levels && base_layer == req_base_layer &&
+        layers == req_layers) {
+        return;
+    }
+    range.base.level = base_level;
+    range.extent.levels = levels;
+    range.base.layer = base_layer;
+    range.extent.layers = layers;
+
+    static std::mutex mutex;
+    static std::map<std::tuple<VAddr, u32, u32, u32, u32>, u32> counts;
+    std::scoped_lock lk{mutex};
+    const auto key = std::make_tuple(image.info.guest_address, req_base_level, req_levels,
+                                     req_base_layer, req_layers);
+    const u32 count = counts[key]++;
+    if (count != 0 && (count & 255) != 0) {
+        return;
+    }
+    LOG_WARNING(Render_Vulkan,
+                "ImageView range clamped (seen {}): image addr={:#x} size={:#x} fmt={} type={} "
+                "levels={} layers={}; requested base_level={} levels={} base_layer={} layers={} "
+                "view_fmt={} view_type={}; clamped to base_level={} levels={} base_layer={} "
+                "layers={}",
+                count + 1, image.info.guest_address, image.info.guest_size,
+                vk::to_string(image.info.pixel_format), magic_enum::enum_name(image.info.type),
+                image.info.resources.levels, image.info.resources.layers, req_base_level,
+                req_levels, req_base_layer, req_layers, vk::to_string(info.format),
+                magic_enum::enum_name(info.type), base_level, levels, base_layer, layers);
+}
 
 vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type) {
     switch (type) {
@@ -94,6 +145,7 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::De
 ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info_,
                      const Image& image, vk::Image view_image)
     : info{info_} {
+    ClampViewRange(info, image);
     vk::ImageViewUsageCreateInfo usage_ci{.usage = image.usage_flags};
     if (!info.is_storage) {
         usage_ci.usage &= ~vk::ImageUsageFlagBits::eStorage;

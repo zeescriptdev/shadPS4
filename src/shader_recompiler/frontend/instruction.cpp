@@ -55,7 +55,11 @@ bool GcnInst::IsCmpx() const {
         (opcode >= Opcode::V_CMPX_F_I32 && opcode <= Opcode::V_CMPX_CLASS_F32) ||
         (opcode >= Opcode::V_CMPX_F_I64 && opcode <= Opcode::V_CMPX_CLASS_F64) ||
         (opcode >= Opcode::V_CMPX_F_U32 && opcode <= Opcode::V_CMPX_T_U32) ||
-        (opcode >= Opcode::V_CMPX_F_U64 && opcode <= Opcode::V_CMPX_T_U64)) {
+        (opcode >= Opcode::V_CMPX_F_U64 && opcode <= Opcode::V_CMPX_T_U64) ||
+        (opcode >= Opcode::V_CMPX_LT_I16 && opcode <= Opcode::V_CMPX_GE_I16) ||
+        (opcode >= Opcode::V_CMPX_LT_U16 && opcode <= Opcode::V_CMPX_GE_U16) ||
+        (opcode >= Opcode::V_CMPX_F_F16 && opcode <= Opcode::V_CMPX_O_F16) ||
+        (opcode >= Opcode::V_CMPX_U_F16 && opcode <= Opcode::V_CMPX_TRU_F16)) {
         return true;
     }
     return false;

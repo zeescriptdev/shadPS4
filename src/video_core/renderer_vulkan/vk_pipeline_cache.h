@@ -5,6 +5,7 @@
 
 #include <map>
 #include <tuple>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 #include <tsl/robin_map.h>
@@ -183,6 +184,7 @@ private:
     Shader::Gcn::FetchShaderData* fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     ComputePipelineKey compute_key{};
+    std::unordered_set<u64> failed_shaders;
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
     std::unique_ptr<PipelineCompiler> compiler;
     std::vector<std::unique_ptr<GraphicsCreateJob>> finished_jobs;

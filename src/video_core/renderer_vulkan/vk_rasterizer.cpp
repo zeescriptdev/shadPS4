@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/buffer_cache/mem_stats.h"
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #include "common/debug.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -10,6 +15,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/renderer_vulkan/vk_breadcrumb.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -19,6 +25,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/renderer_vulkan/vk_xray.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -28,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <vulkan/vulkan_format_traits.hpp>
 
@@ -45,6 +53,11 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
 }
 
 static std::atomic<VideoCore::TextureCache*> dbg_texture_cache_ptr{nullptr};
+
+static bool CsFlushBarrierEnabled();
+static bool TableIncrementalEnabled();
+static bool CpuIndirectEnabled();
+static bool MappedFastEnabled();
 
 Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
                        AmdGpu::Liverpool* liverpool_)
@@ -69,11 +82,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     memory->SetRasterizer(this);
     dbg_texture_cache_ptr = &texture_cache;
+    CsFlushBarrierEnabled();
 
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    Xray::Init(*this);
+    TableIncrementalEnabled();
+    CpuIndirectEnabled();
+    MappedFastEnabled();
+    VideoCore::TextureCache::LazyGpuHashEnabled();
 }
 
 Rasterizer::~Rasterizer() = default;
@@ -213,7 +232,24 @@ std::array<std::atomic<u64>, 5> dbg_rebuild_reason{};
 std::atomic<u64> dbg_draw_count{0};
 std::atomic<u64> dbg_dispatch_count{0};
 std::atomic<u64> dbg_table_draw_count{0};
+std::array<std::atomic<u64>, 4> dbg_csf_events{};
+std::atomic<u64> dbg_csf_forced{0};
+std::atomic<u64> dbg_csf_merged{0};
 std::atomic<s64> dbg_fps_last_ns{0};
+struct IndirectStats {
+    std::atomic<u64> calls{}, direct{}, skipped{}, clear_only{}, direct_cmds{}, zero_cmds{},
+        gpu_args{}, gpu_count{}, range{}, other{}, count_calls{}, count_exact{}, count_gpu{},
+        count_max_sum{}, exact_cmds{};
+};
+IndirectStats dbg_ind;
+struct TableIncStats {
+    std::atomic<u64> full{}, kept{}, rewrite{}, seen{}, redone{}, dwords{}, event{}, layout{},
+        dirty{}, wide{}, other{};
+};
+TableIncStats dbg_inc;
+void Bump(std::atomic<u64>& counter, u64 value = 1) {
+    counter.fetch_add(value, std::memory_order_relaxed);
+}
 struct CsStat {
     u64 count{};
     u64 ns{};
@@ -262,6 +298,122 @@ struct CsTimer {
 };
 }
 
+static bool CsFlushBarrierEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADPS4_CS_FLUSH_BARRIER");
+        const bool value = !(env && std::string_view{env} == "0");
+        LOG_WARNING(Render_Vulkan, "CsFlushBarrier: active={}", value ? 1 : 0);
+        return value;
+    }();
+    return enabled;
+}
+
+static bool PerfSwitch(const char* name, const char* env_name) {
+    const char* env = std::getenv(env_name);
+    const bool value = !(env && std::string_view{env} == "0");
+    LOG_WARNING(Render_Vulkan, "{}: active={} ({})", name, value ? 1 : 0, env_name);
+    return value;
+}
+
+static bool TableIncrementalEnabled() {
+    static const bool enabled = PerfSwitch("TableIncremental", "SHADPS4_TBL_INCREMENTAL");
+    return enabled;
+}
+
+static bool CpuIndirectEnabled() {
+    static const bool enabled = PerfSwitch("CpuIndirect", "SHADPS4_CPU_INDIRECT");
+    return enabled;
+}
+
+static bool CpuCountEnabled() {
+    static const bool enabled = PerfSwitch("CpuCount", "SHADPS4_CPU_COUNT");
+    return enabled;
+}
+
+static bool MappedFastEnabled() {
+    static const bool enabled = PerfSwitch("MappedFast", "SHADPS4_MAPPED_FAST");
+    return enabled;
+}
+
+static std::atomic<u64> dbg_tbl_promoted{0};
+static std::atomic<u64> dbg_tbl_nulled{0};
+static std::atomic<u64> dbg_tbl_promoted_total{0};
+static std::atomic<u64> dbg_tbl_nulled_total{0};
+
+static bool TablePromoteEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADPS4_TABLE_PROMOTE");
+        const bool value = !(env && std::string_view{env} == "0");
+        LOG_WARNING(Render_Vulkan, "TablePromote: active={}", value ? 1 : 0);
+        return value;
+    }();
+    return enabled;
+}
+
+static void TableMismatchCount(bool promoted) {
+    auto& total = promoted ? dbg_tbl_promoted_total : dbg_tbl_nulled_total;
+    (promoted ? dbg_tbl_promoted : dbg_tbl_nulled).fetch_add(1, std::memory_order_relaxed);
+    const u64 n = total.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) {
+        LOG_WARNING(Render_Vulkan, "TablePromote: {} table elements so far (promoted={} nulled={})",
+                    promoted ? "promoted" : "nulled", dbg_tbl_promoted_total.load(),
+                    dbg_tbl_nulled_total.load());
+    }
+}
+
+static void DebugMemLine() {
+    namespace MS = VideoCore::MemStats;
+    const auto mib = [](u64 v) { return v >> 20; };
+    std::string host;
+#ifdef __APPLE__
+    {
+        vm_statistics64_data_t vm{};
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        static u64 last_swapins = 0;
+        static u64 last_swapouts = 0;
+        static u64 last_decomp = 0;
+        static u64 last_comp = 0;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                              reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS) {
+            const u64 page = static_cast<u64>(vm_kernel_page_size);
+            xsw_usage swap{};
+            size_t swap_len = sizeof(swap);
+            const bool has_swap = sysctlbyname("vm.swapusage", &swap, &swap_len, nullptr, 0) == 0;
+            host = fmt::format(
+                " host: wired_mib={} free_mib={} compressor_mib={} compressed_mib={} "
+                "swap_used_mib={} swapins={} swapouts={} decompressions={} compressions={}",
+                mib(u64(vm.wire_count) * page), mib(u64(vm.free_count) * page),
+                mib(u64(vm.compressor_page_count) * page),
+                mib(u64(vm.total_uncompressed_pages_in_compressor) * page),
+                has_swap ? mib(swap.xsu_used) : 0, vm.swapins - last_swapins,
+                vm.swapouts - last_swapouts, vm.decompressions - last_decomp,
+                vm.compressions - last_comp);
+            last_swapins = vm.swapins;
+            last_swapouts = vm.swapouts;
+            last_decomp = vm.decompressions;
+            last_comp = vm.compressions;
+        }
+    }
+#endif
+    LOG_WARNING(Render_Vulkan,
+                "DBG mem: arenas_live={} arena_mib={} arenas_created={} created_mib={} "
+                "released={} merges={} merge_copy_mib={} retired_writes={} resident_mib={} "
+                "fixed_mib={} images={} image_mib={} gc_usage_mib={} gc_trigger_mib={} "
+                "gc_pressure_mib={} gc_critical_mib={}{} gc_mode={} dev_usage_mib={} gc_freed={} "
+                "gc_downloads={} avail_mib={}",
+                MS::arenas_live.load(), mib(MS::arena_bytes_live.load()),
+                MS::arenas_created.load(), mib(MS::arena_bytes_created.load()),
+                MS::arenas_released.load(), MS::arena_merges.load(),
+                mib(MS::arena_merge_copy_bytes.load()), MS::retired_write_copies.load(),
+                mib(MS::resident_bytes.load()), mib(MS::fixed_bytes.load()),
+                static_cast<s64>(MS::image_count.load()),
+                static_cast<s64>(MS::image_bytes.load()) / s64{1 << 20},
+                mib(MS::gc_seen_usage.load()), mib(MS::gc_trigger.load()),
+                mib(MS::gc_pressure.load()), mib(MS::gc_critical.load()), host,
+                MS::gc_image_mode.load() ? "images" : "device", mib(MS::gc_device_usage.load()),
+                MS::gc_freed.load(), MS::gc_downloads.load(), mib(MS::system_available_bytes.load()));
+}
+
 static void DebugFpsTick() {
     static const bool enabled = std::getenv("SHADPS4_DBG_FPS") != nullptr;
     if (!enabled) {
@@ -278,10 +430,43 @@ static void DebugFpsTick() {
     if (now - last >= 1000000000 && dbg_fps_last_ns.compare_exchange_strong(last, now)) {
         const double seconds = double(now - last) / 1e9;
         LOG_WARNING(Render_Vulkan,
-                    "DBG fps: flips={:.1f}/s draws={:.0f}/s dispatches={:.0f}/s table_draws={:.0f}/s",
+                    "DBG fps: flips={:.1f}/s draws={:.0f}/s dispatches={:.0f}/s table_draws={:.0f}/s "
+                    "ind_calls={} ind_direct={} ind_skipped={} ind_clear_only={} ind_direct_cmds={} "
+                    "ind_zero_cmds={} ind_kept_gpu_args={} ind_kept_gpu_count={} ind_kept_range={} "
+                    "ind_kept_other={} ind_count_calls={} ind_count_exact={} ind_count_gpu={} "
+                    "ind_count_max_sum={} ind_exact_cmds={} (ind_* per {:.1f}s)",
                     dbg_flip_count.exchange(0) / seconds, dbg_draw_count.exchange(0) / seconds,
                     dbg_dispatch_count.exchange(0) / seconds,
-                    dbg_table_draw_count.exchange(0) / seconds);
+                    dbg_table_draw_count.exchange(0) / seconds, dbg_ind.calls.exchange(0),
+                    dbg_ind.direct.exchange(0), dbg_ind.skipped.exchange(0),
+                    dbg_ind.clear_only.exchange(0), dbg_ind.direct_cmds.exchange(0),
+                    dbg_ind.zero_cmds.exchange(0), dbg_ind.gpu_args.exchange(0),
+                    dbg_ind.gpu_count.exchange(0), dbg_ind.range.exchange(0),
+                    dbg_ind.other.exchange(0), dbg_ind.count_calls.exchange(0),
+                    dbg_ind.count_exact.exchange(0), dbg_ind.count_gpu.exchange(0),
+                    dbg_ind.count_max_sum.exchange(0), dbg_ind.exact_cmds.exchange(0), seconds);
+        LOG_WARNING(Render_Vulkan,
+                    "DBG csflush: ev_cs_partial={} ev_cache_flush={} ev_acquire_mem={} "
+                    "ev_release_eop={} barrier_forced={} barrier_merged={} (per {:.1f}s)",
+                    dbg_csf_events[0].exchange(0), dbg_csf_events[1].exchange(0),
+                    dbg_csf_events[2].exchange(0), dbg_csf_events[3].exchange(0),
+                    dbg_csf_forced.exchange(0), dbg_csf_merged.exchange(0), seconds);
+        auto& hash_stats = VideoCore::TextureCache::gpu_hash_stats;
+        LOG_WARNING(Render_Vulkan,
+                    "DBG table: promoted={} nulled={} (per {:.1f}s) inc_full={} inc_kept={} "
+                    "inc_rewrite={} slots_seen={} slots_redone={} redo_dwords={} redo_event={} "
+                    "redo_layout={} redo_dirty={} full_wide={} full_other={} hash_deferred={} "
+                    "hash_dropped={} hash_resolved={} hash_immediate={}",
+                    dbg_tbl_promoted.exchange(0), dbg_tbl_nulled.exchange(0), seconds,
+                    dbg_inc.full.exchange(0), dbg_inc.kept.exchange(0),
+                    dbg_inc.rewrite.exchange(0), dbg_inc.seen.exchange(0),
+                    dbg_inc.redone.exchange(0), dbg_inc.dwords.exchange(0),
+                    dbg_inc.event.exchange(0), dbg_inc.layout.exchange(0),
+                    dbg_inc.dirty.exchange(0), dbg_inc.wide.exchange(0),
+                    dbg_inc.other.exchange(0), hash_stats.deferred.exchange(0),
+                    hash_stats.dropped.exchange(0), hash_stats.resolved.exchange(0),
+                    hash_stats.immediate.exchange(0));
+        DebugMemLine();
         if (DbgProf::Enabled()) {
             auto& prof = DbgProf::Get();
             const double flips = std::max(1.0, double(dbg_prof_flips.exchange(0)));
@@ -332,7 +517,24 @@ static void DebugFpsTick() {
     }
 }
 
+static void DebugFrameEmit(size_t which, const char* tag) {
+    DbgProf::FrameLog::Emit(which, tag, [which](const char* t, u64 n, u64 draws, u64 idraws, u64 idx,
+                                          u64 disp, u64 nullpipe, u64 filter, u64 notready,
+                                          u64 zpass, u64 zaddrs, u64 dhash, u64 ihash) {
+        LOG_WARNING(Render_Vulkan,
+                    "DBG {} n={} draws={} idraws={} idx={} disp={} skip_nullpipe={} skip_filter={} "
+                    "skip_notready={} zpass={} zpass_addrs={} dhash={:016x} ihash={:016x}{}",
+                    t, n, draws, idraws, idx, disp, nullpipe, filter, notready, zpass, zaddrs,
+                    dhash, ihash, which == 1 ? DbgProf::BufTrace::EndFrame() : std::string{});
+    });
+}
+
+void DebugGuestFrame() {
+    DebugFrameEmit(1, "gframe");
+}
+
 void DebugCountFlip() {
+    DebugFrameEmit(0, "frame");
     ++dbg_flip_count;
     ++dbg_prof_flips;
     DebugFpsTick();
@@ -343,11 +545,22 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     ++dbg_draw_count;
     DebugFpsTick();
     RENDERER_TRACE;
+    {
+        const auto& r = liverpool->regs;
+        DbgProf::FrameLog::Draw(r.num_indices, r.num_instances.NumInstances(),
+                                is_indexed ? r.index_base_address.Address<VAddr>() +
+                                                 u64(index_offset)
+                                           : 0);
+    }
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
+    if (Xray::Active()) {
+        Xray::Get().SafePoint();
+    }
 
     if (!FilterDraw()) {
+        DbgProf::FrameLog::SkipFilter();
         return;
     }
 
@@ -357,7 +570,20 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return pipeline_cache.GetGraphicsPipeline();
     }();
     if (!pipeline) {
+        DbgProf::FrameLog::SkipNullPipe();
         return;
+    }
+    if (DbgProf::FrameLog::Enabled()) {
+        const auto& hashes = pipeline->GetGraphicsKey().stage_hashes;
+        DbgProf::FrameLog::Shaders(hashes.data(), hashes.size());
+    }
+
+    {
+        const auto stages = pipeline->GetStages();
+        const auto* vertex = stages[u32(Shader::SwStage::Vertex)];
+        const auto* fragment = stages[u32(Shader::SwStage::Fragment)];
+        Breadcrumb::graphics.Record(vertex ? vertex->pgm_hash : 0,
+                                    fragment ? fragment->pgm_hash : 0);
     }
 
     PrepareRenderState(pipeline);
@@ -373,6 +599,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     if (needs_barrier) {
         runtime.FlushBarriers();
+    }
+    if (Xray::Capturing()) {
+        Xray::Get().OnDraw(pipeline, is_indexed, false);
     }
 
     {
@@ -403,6 +632,159 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     ResetBindings(false);
 }
 
+bool Rasterizer::HasPendingTargetClear() const {
+    const auto& regs = liverpool->regs;
+    const bool depth_bound =
+        (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+    if (depth_bound && (regs.depth_render_control.depth_clear_enable ||
+                        regs.depth_render_control.stencil_clear_enable ||
+                        texture_cache.IsMetaCleared(regs.depth_htile_data_base.GetAddress(),
+                                                    regs.depth_view.slice_start))) {
+        return true;
+    }
+    if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable) {
+        return false;
+    }
+    for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+        const auto& col_buf = regs.color_buffers[cb];
+        if (col_buf && (regs.color_target_mask.GetMask(cb) & regs.color_shader_mask.GetMask(cb)) &&
+            texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.BaseSlice())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Rasterizer::IndirectMode Rasterizer::ReadIndirectArgs(bool is_indexed, VAddr args, u32 stride,
+                                                      u32 max_count, VAddr count_address) {
+    constexpr u32 MaxCommands = 1024;
+    constexpr u64 MaxElements = u64{1} << 24;
+    constexpr u32 MaxGuestInstances = 65536u;
+    constexpr u64 MaxInvocations = u64{1} << 27;
+    direct_draws.clear();
+    indirect_exact_count = 0;
+    const bool cpu_count = CpuCountEnabled();
+    Bump(dbg_ind.calls);
+    const u32 expected_stride =
+        is_indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+    const u64 bytes = u64{stride} * max_count;
+    if (stride != expected_stride || max_count == 0 || max_count > MaxCommands || args == 0 ||
+        !memory->IsValidGpuMapping(args, bytes) ||
+        (count_address != 0 && !memory->IsValidGpuMapping(count_address, sizeof(u32)))) {
+        Bump(dbg_ind.other);
+        return IndirectMode::Indirect;
+    }
+    if (count_address != 0) {
+        Bump(dbg_ind.count_calls);
+    }
+    const auto read_count = [&] {
+        u32 guest_count = 0;
+        memory->CopySparseMemory(count_address, reinterpret_cast<u8*>(&guest_count),
+                                 sizeof(guest_count));
+        return std::min(guest_count, max_count);
+    };
+    const auto keep_count_draw = [&] {
+        Bump(dbg_ind.count_gpu);
+        Bump(dbg_ind.count_max_sum, max_count);
+    };
+    if (buffer_cache.IsRegionGpuModified(args, bytes)) {
+        if (cpu_count && count_address != 0) {
+            if (!buffer_cache.IsRegionGpuModified(count_address, sizeof(u32))) {
+                indirect_exact_count = read_count();
+                Bump(dbg_ind.count_exact);
+                Bump(dbg_ind.exact_cmds, indirect_exact_count);
+                return IndirectMode::IndirectExact;
+            }
+            keep_count_draw();
+        }
+        Bump(dbg_ind.gpu_args);
+        return IndirectMode::Indirect;
+    }
+    u32 count = max_count;
+    if (count_address != 0) {
+        if (buffer_cache.IsRegionGpuModified(count_address, sizeof(u32))) {
+            keep_count_draw();
+            Bump(dbg_ind.gpu_count);
+            return IndirectMode::Indirect;
+        }
+        count = read_count();
+    }
+    u64 bound_indices = 0;
+    if (is_indexed && count != 0) {
+        const auto& regs = liverpool->regs;
+        const u64 index_size =
+            regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? sizeof(u16)
+                                                                            : sizeof(u32);
+        const VAddr index_base = regs.index_base_address.Address<VAddr>();
+        const u64 requested = u64{regs.max_index_size} * index_size;
+        bound_indices = index_base != 0 ? MappedSize(index_base, requested) / index_size : 0;
+    }
+    indirect_scratch.resize(u64{count} * stride);
+    if (count != 0) {
+        memory->CopySparseMemory(args, indirect_scratch.data(), indirect_scratch.size());
+    }
+    u64 zero = 0;
+    for (u32 i = 0; i < count; ++i) {
+        const u8* src = indirect_scratch.data() + u64{i} * stride;
+        DirectDraw draw{};
+        if (is_indexed) {
+            VkDrawIndexedIndirectCommand cmd;
+            std::memcpy(&cmd, src, sizeof(cmd));
+            draw = {cmd.indexCount, cmd.instanceCount, cmd.firstIndex, cmd.vertexOffset,
+                    cmd.firstInstance};
+        } else {
+            VkDrawIndirectCommand cmd;
+            std::memcpy(&cmd, src, sizeof(cmd));
+            draw = {cmd.vertexCount, cmd.instanceCount, cmd.firstVertex, 0, cmd.firstInstance};
+        }
+        if (draw.count == 0 || draw.instances == 0) {
+            ++zero;
+            continue;
+        }
+        const bool out_of_range = is_indexed && u64{draw.first} + draw.count > bound_indices;
+        if (!out_of_range && draw.instances > MaxGuestInstances) {
+            Bump(dbg_ind.range);
+            static std::atomic<u64> dropped{0};
+            const u64 n = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((n & (n - 1)) == 0) {
+                LOG_WARNING(Render_Vulkan,
+                            "CpuIndirect: dropped indirect #{} reason=size args={:#x} cmd={} "
+                            "count={} instances={} first={} bound_indices={}",
+                            n, args, i, draw.count, draw.instances, draw.first, bound_indices);
+            }
+            continue;
+        }
+        if (out_of_range || draw.count > MaxElements ||
+            u64{draw.count} * draw.instances > MaxInvocations) {
+            direct_draws.clear();
+            Bump(dbg_ind.range);
+            static std::atomic<u64> reported{0};
+            const u64 n = reported.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((n & (n - 1)) == 0) {
+                LOG_WARNING(Render_Vulkan,
+                            "CpuIndirect: kept indirect #{} reason={} args={:#x} cmd={} count={} "
+                            "instances={} first={} bound_indices={}",
+                            n, out_of_range ? "index-range" : "size", args, i, draw.count,
+                            draw.instances, draw.first, bound_indices);
+            }
+            return IndirectMode::Indirect;
+        }
+        direct_draws.push_back(draw);
+    }
+    Bump(dbg_ind.zero_cmds, zero);
+    if (direct_draws.empty()) {
+        if (!HasPendingTargetClear()) {
+            Bump(dbg_ind.skipped);
+            return IndirectMode::Skip;
+        }
+        Bump(dbg_ind.clear_only);
+    }
+    Bump(dbg_ind.direct);
+    Bump(dbg_ind.direct_cmds, direct_draws.size());
+    return IndirectMode::Direct;
+}
+
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
@@ -410,12 +792,35 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     RENDERER_TRACE;
     ++dbg_draw_count;
     DebugFpsTick();
+    DbgProf::FrameLog::IDraw(arg_address, offset, stride, max_count);
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
+    if (Xray::Active()) {
+        Xray::Get().SafePoint();
+    }
 
     if (!FilterDraw()) {
+        DbgProf::FrameLog::SkipFilter();
         return;
+    }
+
+    const IndirectMode indirect_mode =
+        CpuIndirectEnabled() ? ReadIndirectArgs(is_indexed, arg_address + offset, stride,
+                                                max_count, count_address)
+                             : IndirectMode::Indirect;
+    if (indirect_mode == IndirectMode::Skip) {
+        return;
+    }
+    const bool is_direct = indirect_mode == IndirectMode::Direct;
+    const bool is_exact =
+        indirect_mode == IndirectMode::IndirectExact && indirect_exact_count != 0;
+    if (indirect_mode == IndirectMode::IndirectExact && indirect_exact_count == 0) {
+        if (!HasPendingTargetClear()) {
+            Bump(dbg_ind.skipped);
+            return;
+        }
+        Bump(dbg_ind.clear_only);
     }
 
     const DrawIndirectParams params = {
@@ -428,7 +833,20 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return pipeline_cache.GetGraphicsPipeline(params);
     }();
     if (!pipeline) {
+        DbgProf::FrameLog::SkipNullPipe();
         return;
+    }
+    if (DbgProf::FrameLog::Enabled()) {
+        const auto& hashes = pipeline->GetGraphicsKey().stage_hashes;
+        DbgProf::FrameLog::Shaders(hashes.data(), hashes.size());
+    }
+
+    {
+        const auto stages = pipeline->GetStages();
+        const auto* vertex = stages[u32(Shader::SwStage::Vertex)];
+        const auto* fragment = stages[u32(Shader::SwStage::Fragment)];
+        Breadcrumb::graphics.Record(vertex ? vertex->pgm_hash : 0,
+                                    fragment ? fragment->pgm_hash : 0);
     }
 
     PrepareRenderState(pipeline);
@@ -443,13 +861,25 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
 
     const auto size = stride * max_count;
-    const auto [buffer, base] = buffer_cache.ObtainBuffer(arg_address + offset, size);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
-    bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
+    if (DbgProf::BufTrace::Enabled()) {
+        const bool gm = buffer_cache.IsRegionGpuModified(arg_address + offset, size);
+        const bool stream = size <= 16384 && !gm;
+        const u64 bytes = std::min<u64>(size, 65536);
+        std::vector<u8> tmp(bytes);
+        memory->CopySparseMemory(arg_address + offset, tmp.data(), bytes);
+        DbgProf::BufTrace::IndirectArgs(tmp.data(), bytes, stride, is_indexed, stream, gm);
+    }
+    const VideoCore::Buffer* buffer{};
+    u64 base{};
+    if (!is_direct) {
+        std::tie(buffer, base) = buffer_cache.ObtainBuffer(arg_address + offset, size);
+        needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
+        bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
+    }
 
-    const VideoCore::Buffer* count_buffer;
-    u64 count_offset;
-    if (count_address != 0) {
+    const VideoCore::Buffer* count_buffer{};
+    u64 count_offset{};
+    if (!is_direct && !is_exact && count_address != 0) {
         std::tie(count_buffer, count_offset) = buffer_cache.ObtainBuffer(count_address, 4);
         needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
         bound_buffers.emplace_back(count_buffer, count_offset, 4,
@@ -458,6 +888,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
     if (needs_barrier) {
         runtime.FlushBarriers();
+    }
+    if (Xray::Capturing()) {
+        Xray::Get().OnDraw(pipeline, is_indexed, true);
     }
 
     {
@@ -471,10 +904,22 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
     std::optional<DbgProf::Scope> prof_call{std::in_place, DbgProf::DrawCall};
 
-    if (is_indexed) {
+    if (is_direct) {
+        for (const auto& draw : direct_draws) {
+            if (is_indexed) {
+                cmdbuf.drawIndexed(draw.count, draw.instances, draw.first, draw.vertex_offset,
+                                   draw.first_instance);
+            } else {
+                cmdbuf.draw(draw.count, draw.instances, draw.first, draw.first_instance);
+            }
+        }
+        DebugState.IncDrawCall();
+    } else if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
 
-        if (count_address != 0) {
+        if (is_exact) {
+            cmdbuf.drawIndexedIndirect(buffer->Handle(), base, indirect_exact_count, stride);
+        } else if (count_address != 0) {
             cmdbuf.drawIndexedIndirectCount(buffer->Handle(), base, count_buffer->Handle(),
                                             count_offset, max_count, stride);
         } else {
@@ -484,7 +929,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     } else {
         ASSERT(sizeof(VkDrawIndirectCommand) == stride);
 
-        if (count_address != 0) {
+        if (is_exact) {
+            cmdbuf.drawIndirect(buffer->Handle(), base, indirect_exact_count, stride);
+        } else if (count_address != 0) {
             cmdbuf.drawIndirectCount(buffer->Handle(), base, count_buffer->Handle(), count_offset,
                                      max_count, stride);
         } else {
@@ -497,15 +944,45 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     ResetBindings(false);
 }
 
+static void ReportPartialDispatch(const AmdGpu::ComputeProgram& program, u64 pgm_hash,
+                                  bool indirect) {
+    constexpr u32 PartialThreadGroups = 1u << 1;
+    constexpr u32 UseThreadDimensions = 1u << 5;
+    const auto is_partial = [](const auto& threads) {
+        return threads.partial != 0 && threads.partial != threads.full;
+    };
+    const bool partial = is_partial(program.num_thread_x) || is_partial(program.num_thread_y) ||
+                         is_partial(program.num_thread_z);
+    if (!partial && (program.dispatch_initiator & (PartialThreadGroups | UseThreadDimensions)) == 0) {
+        return;
+    }
+    static std::atomic<u64> reported{0};
+    const u64 n = reported.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) != 0) {
+        return;
+    }
+    LOG_WARNING(Render_Vulkan,
+                "PartialDispatch #{}: shader={:#x} indirect={} initiator={:#x} dims={}x{}x{} "
+                "full={}x{}x{} partial={}x{}x{}",
+                n, pgm_hash, indirect, program.dispatch_initiator, program.dim_x, program.dim_y,
+                program.dim_z, u32(program.num_thread_x.full), u32(program.num_thread_y.full),
+                u32(program.num_thread_z.full), u32(program.num_thread_x.partial),
+                u32(program.num_thread_y.partial), u32(program.num_thread_z.partial));
+}
+
 void Rasterizer::DispatchDirect() {
     DbgProf::Scope prof_scope{DbgProf::Dispatch};
     CsTimer cs_timer;
     ++dbg_dispatch_count;
+    DbgProf::FrameLog::Dispatch();
     DebugFpsTick();
     RENDERER_TRACE;
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
+    if (Xray::Active()) {
+        Xray::Get().SafePoint();
+    }
 
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = [&] {
@@ -518,6 +995,7 @@ void Rasterizer::DispatchDirect() {
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     cs_timer.info = &cs;
+    ReportPartialDispatch(cs_program, cs.pgm_hash, false);
     if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
         return;
     }
@@ -526,11 +1004,16 @@ void Rasterizer::DispatchDirect() {
         return;
     }
 
+    ApplyGuestCsSync();
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
 
+    Breadcrumb::compute.Record(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0);
     scheduler.EndRendering();
+    if (Xray::Capturing()) {
+        Xray::Get().OnDispatch(pipeline, false);
+    }
     {
         DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
         pipeline->BindResources(set_writes, push_data, table_sets);
@@ -549,11 +1032,15 @@ void Rasterizer::DispatchDirect() {
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     DbgProf::Scope prof_scope{DbgProf::Dispatch};
     ++dbg_dispatch_count;
+    DbgProf::FrameLog::Dispatch();
     DebugFpsTick();
     RENDERER_TRACE;
 
     FlushPeriodically();
     scheduler.PopPendingOperations();
+    if (Xray::Active()) {
+        Xray::Get().SafePoint();
+    }
 
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = [&] {
@@ -564,6 +1051,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         return;
     }
 
+    ReportPartialDispatch(cs_program, pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, true);
     if (!BindResources(pipeline)) {
         return;
     }
@@ -572,11 +1060,16 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
     bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
 
+    ApplyGuestCsSync();
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
 
+    Breadcrumb::compute.Record(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0);
     scheduler.EndRendering();
+    if (Xray::Capturing()) {
+        Xray::Get().OnDispatch(pipeline, true);
+    }
     {
         DbgProf::Scope prof_bind{DbgProf::PipeBindRes};
         pipeline->BindResources(set_writes, push_data, table_sets);
@@ -736,6 +1229,33 @@ void Rasterizer::DebugProbeIndexBuffer(const Shader::Info& stage) {
 
 void Rasterizer::OnFence() {
     texture_cache.ProcessDownloadImages();
+}
+
+void Rasterizer::OnGuestCsSync(u32 kind) {
+    if (!CsFlushBarrierEnabled()) {
+        return;
+    }
+    if (kind < dbg_csf_events.size()) {
+        ++dbg_csf_events[kind];
+    }
+    if (cs_dispatched_since_sync) {
+        cs_sync_pending = true;
+        cs_dispatched_since_sync = false;
+    }
+}
+
+void Rasterizer::ApplyGuestCsSync() {
+    if (cs_sync_pending) {
+        runtime.AddComputeWriteDependency();
+        if (needs_barrier) {
+            ++dbg_csf_merged;
+        } else {
+            ++dbg_csf_forced;
+        }
+        needs_barrier = true;
+        cs_sync_pending = false;
+    }
+    cs_dispatched_since_sync = true;
 }
 
 static void DebugTableStats(const Shader::Info& stage) {
@@ -1011,6 +1531,12 @@ void Rasterizer::ResetBindings(bool is_compute) {
         }
         image.binding = {};
     }
+    for (const auto& bound : bound_buffers) {
+        if (bound.src_access & vk::AccessFlagBits2::eShaderWrite) {
+            buffer_cache.ResolveRetiredWrite(bound.buffer, bound.offset, bound.size);
+        }
+    }
+    buffer_cache.ReleaseRetiredArenas();
     for (const auto [buffer, offset, size, src_access] : bound_buffers) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
@@ -1112,6 +1638,9 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     VideoCore::Image& src_image = desc0.is_written ? image1 : image0;
     VideoCore::Image& dst_image = desc0.is_written ? image0 : image1;
     runtime.CopyColorAndDepth(&src_image, &dst_image);
+    if (Xray::Capturing()) {
+        Xray::Get().OnImageCopy("compute", src_image, desc0.is_written ? image0_id : image1_id);
+    }
     return true;
 }
 
@@ -1266,6 +1795,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 if (desc.is_formatted) {
                     flags |= VideoCore::ObtainBufferFlags::IsTexelBuffer;
                 }
+                const bool invalidate_first =
+                    desc.is_written && VideoCore::TextureCache::LazyGpuHashEnabled();
+                if (invalidate_first) {
+                    DbgProf::Scope prof_inv{DbgProf::InvalidateFromGpu};
+                    texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+                }
                 const auto [buffer, offset] =
                     buffer_cache.ObtainBuffer(vsharp.base_address, size, flags);
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
@@ -1277,7 +1812,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
                 bound_buffers.emplace_back(buffer, offset, size, src_access);
-                if (desc.is_written) {
+                if (desc.is_written && !invalidate_first) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     DbgProf::Scope prof_inv{DbgProf::InvalidateFromGpu};
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
@@ -1306,28 +1841,49 @@ void Rasterizer::ResolveImageBinding(const Shader::Info& stage,
     const auto tsharp = image_desc.GetSharp(stage, image_desc.descriptor_count != 0 ? i : 0);
     const auto data_fmt = tsharp.GetDataFmt();
     const auto num_fmt = tsharp.GetNumberFmt();
+    bool promote_to_array = false;
     if (image_desc.descriptor_count != 0 && tsharp) {
-        if (tsharp.GetViewType(image_desc.is_array) !=
-                representative.GetViewType(image_desc.is_array) ||
-            AmdGpu::IsInteger(num_fmt) != AmdGpu::IsInteger(representative.GetNumberFmt()) ||
-            tsharp.GetNumberConversion() != representative.GetNumberConversion()) {
-            static std::set<std::pair<u64, u32>> reported;
-            if (reported.insert({stage.pgm_hash, image_idx}).second) {
+        const auto elem_view = tsharp.GetViewType(image_desc.is_array);
+        const auto rep_view = representative.GetViewType(image_desc.is_array);
+        const bool same_class =
+            AmdGpu::IsInteger(num_fmt) == AmdGpu::IsInteger(representative.GetNumberFmt()) &&
+            tsharp.GetNumberConversion() == representative.GetNumberConversion();
+        if (elem_view != rep_view || !same_class) {
+            promote_to_array = same_class && TablePromoteEnabled() &&
+                               elem_view == AmdGpu::ImageType::Color2D &&
+                               rep_view == AmdGpu::ImageType::Color2DArray &&
+                               tsharp.Address() != 0 &&
+                               data_fmt != AmdGpu::DataFormat::FormatInvalid;
+            static std::mutex reported_mutex;
+            static std::set<std::tuple<u64, u32, int>> reported;
+            bool report = false;
+            {
+                std::scoped_lock lk{reported_mutex};
+                report = reported.insert({stage.pgm_hash, image_idx, static_cast<int>(elem_view)})
+                             .second;
+            }
+            if (report) {
                 LOG_WARNING(Render_Vulkan,
                             "Incompatible image descriptor array element {} in shader {:#x} "
-                            "resource {} (view {} vs {}, int {} vs {}, conv {} vs {}, fmt {} vs {}), "
-                            "further mismatches are not reported",
-                            i, stage.pgm_hash, image_idx,
-                            static_cast<int>(tsharp.GetViewType(image_desc.is_array)),
-                            static_cast<int>(representative.GetViewType(image_desc.is_array)),
-                            AmdGpu::IsInteger(num_fmt),
+                            "resource {} (view {} vs {}, int {} vs {}, conv {} vs {}, fmt {} vs {}, "
+                            "nfmt {}, elem {}x{}x{} levels {} addr {:#x}, expected_type {}, "
+                            "action {}), further mismatches of this view type are not reported",
+                            i, stage.pgm_hash, image_idx, static_cast<int>(elem_view),
+                            static_cast<int>(rep_view), AmdGpu::IsInteger(num_fmt),
                             AmdGpu::IsInteger(representative.GetNumberFmt()),
                             static_cast<int>(tsharp.GetNumberConversion()),
                             static_cast<int>(representative.GetNumberConversion()),
-                            static_cast<int>(data_fmt), static_cast<int>(representative.GetDataFmt()));
+                            static_cast<int>(data_fmt), static_cast<int>(representative.GetDataFmt()),
+                            static_cast<int>(num_fmt), u32(tsharp.width) + 1,
+                            u32(tsharp.height) + 1, u32(tsharp.depth) + 1, tsharp.NumLevels(),
+                            tsharp.Address(), image_desc.descriptor_expected_type,
+                            promote_to_array ? "promote-2darray" : "null");
             }
-            out.image_id = {};
-            return;
+            TableMismatchCount(promote_to_array);
+            if (!promote_to_array) {
+                out.image_id = {};
+                return;
+            }
         }
     }
     if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
@@ -1349,6 +1905,9 @@ void Rasterizer::ResolveImageBinding(const Shader::Info& stage,
     const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
     auto& [image_id, desc] = out;
     std::construct_at(&desc, tsharp, image_desc);
+    if (promote_to_array) {
+        desc.view_info.type = AmdGpu::ImageType::Color2DArray;
+    }
 
     if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
         ASSERT(num_bindings == 1);
@@ -1448,6 +2007,268 @@ void Rasterizer::PrepareTextures(const Shader::Info& stage, Shader::Backend::Bin
     }
 }
 
+Rasterizer::TableSlot Rasterizer::MakeTableSlot(ImageBinding& entry) {
+    TableSlot slot{};
+    const auto info = MakeImageInfo(entry, true);
+    slot.view = info.imageView;
+    slot.layout = info.imageLayout;
+    if (!entry.image_id) {
+        return slot;
+    }
+    const auto& image = texture_cache.GetImage(entry.image_id);
+    slot.image_id = entry.image_id;
+    slot.image_uid = image.image_uid;
+    slot.image_begin = image.info.guest_address;
+    slot.image_end = slot.image_begin + std::max<u64>(image.info.guest_size, 1);
+    slot.desc_begin = entry.desc.info.guest_address;
+    slot.desc_end = slot.desc_begin + std::max<u64>(entry.desc.info.guest_size, 1);
+    return slot;
+}
+
+void Rasterizer::IndexTableSlots(ResolvedTable& resolved) {
+    resolved.images.clear();
+    resolved.image_set.clear();
+    resolved.ranges.clear();
+    resolved.image_uids.clear();
+    resolved.range_lo = ~VAddr{0};
+    resolved.range_hi = 0;
+    const auto add_range = [&](VAddr begin, VAddr end) {
+        if (!resolved.ranges.empty() &&
+            resolved.ranges.back() == std::pair<VAddr, VAddr>{begin, end}) {
+            return;
+        }
+        resolved.ranges.emplace_back(begin, end);
+        resolved.range_lo = std::min(resolved.range_lo, begin);
+        resolved.range_hi = std::max(resolved.range_hi, end);
+    };
+    u64 last_uid = 0;
+    for (const auto& slot : resolved.slots) {
+        if (!slot.image_id) {
+            continue;
+        }
+        if (resolved.images.empty() || slot.image_uid != last_uid) {
+            last_uid = slot.image_uid;
+            if (resolved.image_uids.insert(slot.image_uid).second) {
+                resolved.images.push_back(slot.image_id);
+                resolved.image_set.insert(slot.image_id);
+            }
+        }
+        add_range(slot.image_begin, slot.image_end);
+        add_range(slot.desc_begin, slot.desc_end);
+    }
+}
+
+std::unique_ptr<VideoCore::Buffer> Rasterizer::AcquireTableRecords(u64 bytes) {
+    for (auto it = free_table_buffers.begin(); it != free_table_buffers.end(); ++it) {
+        if (*it && (*it)->size_bytes == bytes && (*it)->mapped_data.size() >= bytes) {
+            auto buffer = std::move(*it);
+            free_table_buffers.erase(it);
+            return buffer;
+        }
+    }
+    if (free_table_buffers.size() >= 32) {
+        free_table_buffers.erase(free_table_buffers.begin());
+    }
+    return std::make_unique<VideoCore::Buffer>(instance, 0, bytes, VideoCore::MemoryType::Stream,
+                                               "TableRecords");
+}
+
+Rasterizer::TableUpdate Rasterizer::UpdateTableSlots(const Shader::Info& stage,
+                                                     const Shader::ImageResource& image_desc,
+                                                     ResolvedTable& resolved,
+                                                     const AmdGpu::Image& representative,
+                                                     u32 extent) {
+    constexpr u32 MaxRounds = 4;
+    constexpr size_t MaxTrackedIds = 64;
+    const auto give_up = [](std::atomic<u64>& counter) {
+        Bump(counter);
+        return TableUpdate::Full;
+    };
+    const u32 count = image_desc.descriptor_count;
+    const auto& fetch = image_desc.sharp_fetch;
+    const u32 first = fetch.offsets[0];
+    bool contiguous = std::to_underlying(fetch.summary) !=
+                      std::to_underlying(std::remove_cvref_t<decltype(fetch)>::Summary::Invalid);
+    if (fetch.summary != std::remove_cvref_t<decltype(fetch)>::Summary::SingleLoad) {
+        contiguous &= fetch.load_mask == 0xff;
+        for (u32 k = 0; k < fetch.offsets.size(); ++k) {
+            contiguous &= fetch.offsets[k] == first + k;
+        }
+    }
+    const size_t record_dwords = size_t{count} * 8;
+    if (!contiguous || extent == 0 || extent > count ||
+        stage.flattened_ud_buf.size() < first + record_dwords ||
+        resolved.records.size() != record_dwords) {
+        return give_up(dbg_inc.other);
+    }
+    const u32* records = stage.flattened_ud_buf.data() + first;
+    const u32 image_idx = static_cast<u32>(&image_desc - stage.images.data());
+
+    const u64 dirty_end = texture_cache.GpuDirtyPosition();
+    if (resolved.dirty_position < texture_cache.GpuDirtyBase()) {
+        return give_up(dbg_inc.other);
+    }
+    table_dirty_ids.clear();
+    for (u64 at = resolved.dirty_position; at < dirty_end; ++at) {
+        const auto image_id = texture_cache.GpuDirtyAt(at);
+        if (resolved.image_set.contains(image_id) &&
+            std::ranges::find(table_dirty_ids, image_id) == table_dirty_ids.end()) {
+            table_dirty_ids.push_back(image_id);
+        }
+    }
+
+    u64 event_position = resolved.event_position;
+    u64 layout_position = resolved.layout_position;
+    const auto collect = [&]() {
+        table_events.clear();
+        table_layout_uids.clear();
+        if (!texture_cache.CollectEvents(event_position, resolved.range_lo, resolved.range_hi,
+                                         table_events)) {
+            return false;
+        }
+        const u64 layout_base = VideoCore::Image::table_layout_base;
+        const auto& layout_log = VideoCore::Image::table_layout_log;
+        if (layout_position < layout_base) {
+            return false;
+        }
+        for (u64 at = layout_position; at < layout_base + layout_log.size(); ++at) {
+            const u64 uid = layout_log[at - layout_base];
+            if (resolved.image_uids.contains(uid) &&
+                std::ranges::find(table_layout_uids, uid) == table_layout_uids.end()) {
+                table_layout_uids.push_back(uid);
+            }
+        }
+        layout_position = layout_base + layout_log.size();
+        if (table_layout_uids.size() > MaxTrackedIds || table_dirty_ids.size() > MaxTrackedIds) {
+            return false;
+        }
+        std::ranges::sort(table_events);
+        size_t merged = 0;
+        for (size_t i = 0; i < table_events.size(); ++i) {
+            if (merged != 0 && table_events[i].first <= table_events[merged - 1].second) {
+                table_events[merged - 1].second =
+                    std::max(table_events[merged - 1].second, table_events[i].second);
+            } else {
+                table_events[merged++] = table_events[i];
+            }
+        }
+        table_events.resize(merged);
+        return true;
+    };
+    const auto hit_by_event = [&](VAddr begin, VAddr end) {
+        const auto it = std::ranges::upper_bound(table_events, begin, {},
+                                                 &std::pair<VAddr, VAddr>::second);
+        return it != table_events.end() && it->first < end;
+    };
+
+    const u32 old_extent = static_cast<u32>(resolved.slots.size());
+    table_redo.assign(extent, 0);
+    table_redo_list.clear();
+    const auto mark = [&](u32 index, std::atomic<u64>& counter) {
+        table_redo[index] = 1;
+        table_redo_list.push_back(index);
+        Bump(counter);
+    };
+    const auto mark_kept = [&](bool with_dirty) {
+        const bool check_events = !table_events.empty();
+        const bool check_layouts = !table_layout_uids.empty();
+        const bool check_dirty = with_dirty && !table_dirty_ids.empty();
+        if (!check_events && !check_layouts && !check_dirty) {
+            return;
+        }
+        for (u32 i = 0; i < std::min(extent, old_extent); ++i) {
+            const auto& slot = resolved.slots[i];
+            if (table_redo[i] || !slot.image_id) {
+                continue;
+            }
+            if (check_events && (hit_by_event(slot.image_begin, slot.image_end) ||
+                                 hit_by_event(slot.desc_begin, slot.desc_end))) {
+                mark(i, dbg_inc.event);
+            } else if (check_layouts && std::ranges::find(table_layout_uids, slot.image_uid) !=
+                                            table_layout_uids.end()) {
+                mark(i, dbg_inc.layout);
+            } else if (check_dirty && std::ranges::find(table_dirty_ids, slot.image_id) !=
+                                          table_dirty_ids.end()) {
+                mark(i, dbg_inc.dirty);
+            }
+        }
+    };
+
+    if (!collect()) {
+        return give_up(dbg_inc.other);
+    }
+    const bool data_changed =
+        std::memcmp(records, resolved.records.data(), record_dwords * sizeof(u32)) != 0;
+    if (data_changed || extent > old_extent) {
+        for (u32 i = 0; i < extent; ++i) {
+            if (i >= old_extent || std::memcmp(records + size_t{i} * 8,
+                                               resolved.records.data() + size_t{i} * 8,
+                                               8 * sizeof(u32)) != 0) {
+                mark(i, dbg_inc.dwords);
+            }
+        }
+    }
+    mark_kept(true);
+    Bump(dbg_inc.seen, extent);
+    if (table_redo_list.size() > 32 && table_redo_list.size() * 4 > size_t{extent} * 3) {
+        return give_up(dbg_inc.wide);
+    }
+
+    bool infos_changed = extent != old_extent;
+    bool images_changed = infos_changed;
+    resolved.slots_valid = false;
+    resolved.slots.resize(extent);
+    size_t done = 0;
+    for (u32 round = 0; done < table_redo_list.size(); ++round) {
+        if (round == MaxRounds) {
+            return give_up(dbg_inc.other);
+        }
+        const size_t end = table_redo_list.size();
+        table_entries.resize(end - done);
+        for (size_t k = done; k < end; ++k) {
+            ResolveImageBinding(stage, image_desc, image_idx, table_redo_list[k], representative,
+                                table_entries[k - done]);
+        }
+        RefreshBoundImages(table_entries);
+        for (size_t k = done; k < end; ++k) {
+            auto& slot = resolved.slots[table_redo_list[k]];
+            const TableSlot fresh = MakeTableSlot(table_entries[k - done]);
+            const bool same_image =
+                fresh.image_id == slot.image_id && fresh.image_uid == slot.image_uid;
+            infos_changed |= !same_image || fresh.view != slot.view || fresh.layout != slot.layout;
+            images_changed |= !same_image || fresh.image_begin != slot.image_begin ||
+                              fresh.image_end != slot.image_end ||
+                              fresh.desc_begin != slot.desc_begin ||
+                              fresh.desc_end != slot.desc_end;
+            slot = fresh;
+        }
+        Bump(dbg_inc.redone, end - done);
+        done = end;
+        if (!collect()) {
+            return give_up(dbg_inc.other);
+        }
+        mark_kept(false);
+    }
+    for (const u32 index : table_redo_list) {
+        const auto& slot = resolved.slots[index];
+        if (!slot.image_id) {
+            continue;
+        }
+        const auto* image = texture_cache.PeekImage(slot.image_id);
+        if (!image || !image->IsRegistered() || image->image_uid != slot.image_uid) {
+            return give_up(dbg_inc.other);
+        }
+    }
+    if (images_changed) {
+        IndexTableSlots(resolved);
+    }
+    resolved.dirty_position = dirty_end;
+    resolved.event_position = event_position;
+    resolved.layout_position = layout_position;
+    resolved.slots_valid = true;
+    return infos_changed || data_changed ? TableUpdate::Rewrite : TableUpdate::Kept;
+}
+
 vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
                                               const Shader::ImageResource& image_desc) {
     const u64 prof_start = DbgProf::Enabled() ? DbgProf::Now() : 0;
@@ -1465,6 +2286,9 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
     }
     while (!pending_table_buffers.empty() &&
            scheduler.IsFree(pending_table_buffers.front().tick)) {
+        if (TableIncrementalEnabled() && free_table_buffers.size() < 32) {
+            free_table_buffers.push_back(std::move(pending_table_buffers.front().buffer));
+        }
         pending_table_buffers.pop_front();
     }
 
@@ -1517,17 +2341,15 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
     };
     u32 invalid_reason = 0;
     const auto events_clean = [&]() {
-        const u64 event_end = texture_cache.EventPosition();
-        if (resolved.event_position != event_end) {
-            if (resolved.event_position < texture_cache.EventBase()) {
+        u64 event_end = resolved.event_position;
+        if (texture_cache.EventPosition() != event_end) {
+            table_events.clear();
+            if (!texture_cache.CollectEvents(event_end, resolved.range_lo, resolved.range_hi,
+                                             table_events)) {
                 invalid_reason = 3;
                 return false;
             }
-            for (u64 at = resolved.event_position; at < event_end; ++at) {
-                const auto [begin, end] = texture_cache.EventAt(at);
-                if (begin >= resolved.range_hi || end <= resolved.range_lo) {
-                    continue;
-                }
+            for (const auto& [begin, end] : table_events) {
                 for (const auto& range : resolved.ranges) {
                     if (begin < range.second && range.first < end) {
                         invalid_reason = 3;
@@ -1565,6 +2387,9 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
             resolved.frame = frame;
         }
         prof_done(DbgProf::TableHit);
+        if (Xray::Capturing()) {
+            Xray::Get().OnTable(stage, image_desc, true);
+        }
         return resolved.set;
     }
 
@@ -1580,17 +2405,66 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
     const u32 image_idx = static_cast<u32>(&image_desc - stage.images.data());
     const AmdGpu::Image representative = image_desc.GetSharp(stage);
     std::optional<DbgProf::Scope> prof_resolve{std::in_place, DbgProf::TblResolve};
-    table_entries.resize(extent);
-    for (u32 i = 0; i < extent; ++i) {
-        ResolveImageBinding(stage, image_desc, image_idx, i, representative, table_entries[i]);
+    const u32 first_record = image_desc.sharp_fetch.offsets[0];
+    const std::tuple<u32, bool, u32> representative_class{
+        static_cast<u32>(representative.GetViewType(image_desc.is_array)),
+        AmdGpu::IsInteger(representative.GetNumberFmt()),
+        static_cast<u32>(representative.GetNumberConversion())};
+    TableUpdate update = TableUpdate::Full;
+    if (TableIncrementalEnabled() && !Xray::Capturing() && generation != ~0ull && resolved.set &&
+        resolved.slots_valid && resolved.count == count &&
+        resolved.representative == representative_class) {
+        update = UpdateTableSlots(stage, image_desc, resolved, representative, extent);
     }
-    RefreshBoundImages(table_entries);
+    if (update == TableUpdate::Kept) {
+        prof_resolve.reset();
+        Bump(dbg_inc.kept);
+        resolved.generation = generation;
+        resolved.data_generation = generation;
+        if (resolved.frame != frame) {
+            for (const auto image_id : resolved.images) {
+                texture_cache.TouchImageId(image_id);
+            }
+            resolved.frame = frame;
+        }
+        prof_done(DbgProf::TableRebuild);
+        return resolved.set;
+    }
+    if (update == TableUpdate::Full) {
+        Bump(dbg_inc.full);
+        resolved.slots_valid = false;
+        table_entries.resize(extent);
+        for (u32 i = 0; i < extent; ++i) {
+            ResolveImageBinding(stage, image_desc, image_idx, i, representative, table_entries[i]);
+        }
+        RefreshBoundImages(table_entries);
+        if (Xray::Capturing()) {
+            Xray::Get().OnTable(stage, image_desc, false);
+        }
+        resolved.slots.clear();
+        resolved.slots.reserve(extent);
+        for (auto& entry : table_entries) {
+            resolved.slots.push_back(MakeTableSlot(entry));
+        }
+        resolved.dirty_position = dirty_position_at_start;
+        resolved.event_position = texture_cache.EventPosition();
+        resolved.layout_position = VideoCore::Image::table_layout_base +
+                                   VideoCore::Image::table_layout_log.size();
+        IndexTableSlots(resolved);
+    } else {
+        Bump(dbg_inc.rewrite);
+        if (resolved.frame != frame) {
+            for (const auto image_id : resolved.images) {
+                texture_cache.TouchImageId(image_id);
+            }
+        }
+    }
     table_infos.clear();
     table_infos.reserve(count);
     u32 resolved_images = 0;
-    for (auto& entry : table_entries) {
-        resolved_images += entry.image_id ? 1 : 0;
-        table_infos.push_back(MakeImageInfo(entry, true));
+    for (const auto& slot : resolved.slots) {
+        resolved_images += slot.image_id ? 1 : 0;
+        table_infos.emplace_back(VK_NULL_HANDLE, slot.view, slot.layout);
     }
     table_infos.resize(count, vk::DescriptorImageInfo{VK_NULL_HANDLE, VK_NULL_HANDLE,
                                                       vk::ImageLayout::eGeneral});
@@ -1598,10 +2472,9 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
 
     if (!resolved.data || generation == ~0ull || resolved.data_generation != generation) {
         const u64 bytes = u64{count} * 8 * sizeof(u32);
-        auto fresh = std::make_unique<VideoCore::Buffer>(
-            instance, 0, bytes, VideoCore::MemoryType::Stream, "TableRecords");
+        auto fresh = AcquireTableRecords(bytes);
         ASSERT_MSG(fresh->mapped_data.size() >= bytes, "Table record buffer is not host mapped");
-        const u32 first = image_desc.sharp_fetch.offsets[0];
+        const u32 first = first_record;
         ASSERT(stage.flattened_ud_buf.size() >= first + count * 8u);
         std::memcpy(fresh->mapped_data.data(), stage.flattened_ud_buf.data() + first, bytes);
         if (!fresh->is_coherent) {
@@ -1612,6 +2485,12 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
         }
         resolved.data = std::move(fresh);
         resolved.data_generation = generation;
+    }
+    if (TableIncrementalEnabled()) {
+        const u32* records = stage.flattened_ud_buf.data() + first_record;
+        resolved.records.assign(records, records + u64{count} * 8);
+        resolved.representative = representative_class;
+        resolved.slots_valid = true;
     }
 
     std::optional<DbgProf::Scope> prof_write{std::in_place, DbgProf::TblWrite};
@@ -1647,35 +2526,6 @@ vk::DescriptorSet Rasterizer::AcquireTableSet(const Shader::Info& stage,
     resolved.frame = frame;
     resolved.texture_epoch = texture_cache.Epoch();
     resolved.layout_epoch = VideoCore::Image::table_epoch;
-    resolved.images.clear();
-    resolved.image_set.clear();
-    resolved.dirty_position = dirty_position_at_start;
-    resolved.event_position = texture_cache.EventPosition();
-    resolved.layout_position = VideoCore::Image::table_layout_base +
-                               VideoCore::Image::table_layout_log.size();
-    resolved.ranges.clear();
-    resolved.image_uids.clear();
-    resolved.range_lo = ~VAddr{0};
-    resolved.range_hi = 0;
-    const auto add_range = [&](VAddr begin, u64 size) {
-        const VAddr end = begin + std::max<u64>(size, 1);
-        if (!resolved.ranges.empty() && resolved.ranges.back() == std::pair<VAddr, VAddr>{begin, end}) {
-            return;
-        }
-        resolved.ranges.emplace_back(begin, end);
-        resolved.range_lo = std::min(resolved.range_lo, begin);
-        resolved.range_hi = std::max(resolved.range_hi, end);
-    };
-    for (const auto& entry : table_entries) {
-        if (entry.image_id) {
-            resolved.images.push_back(entry.image_id);
-            resolved.image_set.insert(entry.image_id);
-            const auto& image = texture_cache.GetImage(entry.image_id);
-            resolved.image_uids.insert(image.image_uid);
-            add_range(image.info.guest_address, image.info.guest_size);
-            add_range(entry.desc.info.guest_address, entry.desc.info.guest_size);
-        }
-    }
 
     prof_done(DbgProf::TableRebuild);
     static const bool debug_enabled = std::getenv("SHADPS4_RT_DUMP_DIR") != nullptr;
@@ -1981,6 +2831,9 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
         regs.depth_buffer.StencilWriteAddress()));
 
     runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
+    if (Xray::Capturing()) {
+        Xray::Get().OnImageCopy("depth_stencil", read_image, write_id);
+    }
 
     ScopeMarkerEnd();
 }
@@ -2028,6 +2881,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    if (Xray::Capturing() && !dst_gds && !src_gds) {
+        Xray::Get().OnBufferCopy(dst, src, num_bytes);
+    }
     if (!dst_gds) {
         const bool host_copy = !buffer_cache.IsRegionGpuModified(dst, num_bytes) && !src_gds &&
                                !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
@@ -2119,7 +2975,10 @@ u64 Rasterizer::MappedSize(VAddr addr, u64 size) {
 }
 
 std::pair<u64, u64> Rasterizer::MappedSizeAndExtent(VAddr addr, u64 size) {
-    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    std::optional<Common::RecursiveSharedLock<Common::SxLock>> lock;
+    if (!MappedFastEnabled()) {
+        lock.emplace(mapped_ranges_mutex);
+    }
     const u64 generation = mapped_generation.load(std::memory_order_relaxed);
     auto& entry = mapped_cache[((addr >> 4) ^ (size * 0x9E3779B97F4A7C15ull >> 40)) &
                                (mapped_cache.size() - 1)];

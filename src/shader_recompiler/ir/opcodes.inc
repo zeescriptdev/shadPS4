@@ -478,6 +478,9 @@ OPCODE(InverseBallot,                                       U1,             U64,
 OPCODE(DataAppend,                                          U32,            U32,            U1                                                              )
 OPCODE(DataConsume,                                         U32,            U32,            U1                                                              )
 OPCODE(GroupAny,                                            U1,             U1,                                                                             )
+OPCODE(SubgroupOr,                                          U32,            U32,                                                                            )
+OPCODE(DppShuffle,                                          U32,            U32,            U32,            U1                                              )
+OPCODE(DppLaneValid,                                        U1,             U32,            U1                                                              )
 
 // Time operations
 OPCODE(Memtime,                                             U64,                                                                                            )

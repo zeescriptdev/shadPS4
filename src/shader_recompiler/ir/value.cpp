@@ -19,7 +19,7 @@ IR::Type Value::Type() const noexcept {
     return type;
 }
 
-u64 Value::Hash() const noexcept {
+u64 Value::Hash() const {
     const u64 h = HashCombine(static_cast<u64>(type), 0ULL);
     switch (type) {
     case Type::Void:

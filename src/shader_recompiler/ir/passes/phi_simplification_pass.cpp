@@ -57,7 +57,7 @@ struct PhiScc {
     u64 hash{};
     InstList phis;
 
-    bool HasCommonOp(CommonOp& out) const noexcept {
+    bool HasCommonOp(CommonOp& out) const {
         out = {};
         for (const IR::Inst* phi : phis) {
             for (size_t i = 0; i < phi->NumArgs(); ++i) {
@@ -89,7 +89,7 @@ struct PhiScc {
         return true;
     }
 
-    InstList SccUses() const noexcept {
+    InstList SccUses() const {
         InstList uses;
         for (const IR::Inst* phi : phis) {
             for (auto [user, operand] : phi->Uses()) {
@@ -101,7 +101,7 @@ struct PhiScc {
         return uses;
     }
 
-    void FoldCommonOp(CommonOp& common_op) noexcept {
+    void FoldCommonOp(CommonOp& common_op) {
         const IR::Type new_type{IR::ArgTypeOf(common_op.op, 0)};
         for (IR::Inst* phi : phis) {
             IR::Block* block = phi->GetParent();
@@ -140,7 +140,7 @@ struct PhiScc {
         }
     }
 
-    void ComputeStructureHash() noexcept {
+    void ComputeStructureHash() {
         hash = HashCombine(0ull, phis.size());
         for (const IR::Inst* phi : phis) {
             hash = HashCombine(hash, reinterpret_cast<u64>(phi->GetParent()));
@@ -162,7 +162,7 @@ struct PhiScc {
         }
     }
 
-    bool IsSameAs(const PhiScc& other) const noexcept {
+    bool IsSameAs(const PhiScc& other) const {
         if (phis.size() != other.phis.size()) {
             return false;
         }

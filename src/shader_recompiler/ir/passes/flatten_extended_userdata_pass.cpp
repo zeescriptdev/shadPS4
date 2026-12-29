@@ -3,6 +3,7 @@
 
 #include <unordered_map>
 #include <boost/container/flat_map.hpp>
+#include <optional>
 #include <queue>
 #include <xbyak/xbyak.h>
 #include <xbyak/xbyak_util.h>
@@ -122,6 +123,12 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
 
 using namespace Shader;
 
+struct LoopTable {
+    IR::Inst* phi{};
+    u32 init{};
+    u32 count{};
+};
+
 struct PassInfo {
     struct PointerListCompare {
         bool operator()(const IR::Value& a, const IR::Value& b) const {
@@ -166,6 +173,9 @@ struct PassInfo {
 
     // pick a single inst for a given value number
     std::unordered_map<u32, IR::Inst*> vn_to_inst;
+
+    std::unordered_map<IR::Inst*, LoopTable> loop_tables;
+    Info* info{};
 
     // Bumped during codegen to assign offsets to readconsts
     u16 dst_off_dw;
@@ -571,7 +581,7 @@ static inline bool PushPtr(Xbyak::CodeGenerator& c, PassInfo& pass_info, const I
     if (off_dw.IsImmediate()) {
         c.mov(rdi, ptr[rdi + (off_dw.U32() << 2)]);
     } else {
-        ABORT_ON_FAILURE(ComputeOffset(c, r10d, pass_info, off_dw));
+        POP_ABORT_ON_FAILURE(ComputeOffset(c, r10d, pass_info, off_dw));
         c.shl(r10d, 2);
         c.mov(r10d, r10d);
         c.mov(rdi, ptr[rdi + r10]);
@@ -585,6 +595,145 @@ static inline void PopPtr(Xbyak::CodeGenerator& c) {
     c.pop(rdi);
 }
 
+static constexpr u32 MAX_OFFSET_DEPTH = 16;
+static constexpr u32 MAX_LOOP_TABLE_COUNT = 64;
+
+static bool IsImmediateU32(const IR::Value& value) {
+    return value.IsImmediate() && value.Type() == IR::Type::U32;
+}
+
+static bool FindLoopPhi(const IR::Value& value, IR::Inst*& phi, u32 depth = 0) {
+    if (value.IsImmediate()) {
+        return IsImmediateU32(value);
+    }
+    if (depth >= MAX_OFFSET_DEPTH) {
+        return false;
+    }
+    IR::Inst* const inst = value.TryInst();
+    if (!inst) {
+        return false;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::Phi:
+        if (phi && phi != inst) {
+            return false;
+        }
+        phi = inst;
+        return true;
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+        return FindLoopPhi(inst->Arg(0), phi, depth + 1) &&
+               FindLoopPhi(inst->Arg(1), phi, depth + 1);
+    default:
+        return false;
+    }
+}
+
+static u32 EvaluateLoopOffset(const IR::Value& value, u32 phi_value) {
+    if (value.IsImmediate()) {
+        return value.U32();
+    }
+    const IR::Inst* const inst = value.TryInst();
+    if (inst->GetOpcode() == IR::Opcode::Phi) {
+        return phi_value;
+    }
+    const u32 lhs = EvaluateLoopOffset(inst->Arg(0), phi_value);
+    const u32 rhs = EvaluateLoopOffset(inst->Arg(1), phi_value);
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::IAdd32:
+        return lhs + rhs;
+    case IR::Opcode::ISub32:
+        return lhs - rhs;
+    case IR::Opcode::IMul32:
+        return lhs * rhs;
+    case IR::Opcode::ShiftLeftLogical32:
+        return lhs << (rhs & 31);
+    case IR::Opcode::ShiftRightLogical32:
+        return lhs >> (rhs & 31);
+    case IR::Opcode::BitwiseAnd32:
+        return lhs & rhs;
+    case IR::Opcode::BitwiseOr32:
+        return lhs | rhs;
+    default:
+        UNREACHABLE();
+    }
+}
+
+static u32 LoopLimit(const IR::Inst* counter) {
+    u32 limit = 0;
+    for (const auto& [user, operand] : counter->Uses()) {
+        if (operand != 0 || user->NumArgs() < 2 || !IsImmediateU32(user->Arg(1))) {
+            continue;
+        }
+        const u32 bound = user->Arg(1).U32();
+        switch (user->GetOpcode()) {
+        case IR::Opcode::ULessThan32:
+        case IR::Opcode::SLessThan32:
+        case IR::Opcode::UGreaterThanEqual32:
+        case IR::Opcode::SGreaterThanEqual32:
+            limit = std::max(limit, bound);
+            break;
+        case IR::Opcode::ULessThanEqual32:
+        case IR::Opcode::SLessThanEqual32:
+        case IR::Opcode::UGreaterThan32:
+        case IR::Opcode::SGreaterThan32:
+            limit = std::max(limit, bound == UINT32_MAX ? bound : bound + 1);
+            break;
+        default:
+            break;
+        }
+    }
+    return limit;
+}
+
+static std::optional<LoopTable> MatchLoopTable(const IR::Value& off_dw) {
+    LoopTable table{};
+    if (!FindLoopPhi(off_dw, table.phi) || !table.phi || table.phi->NumArgs() != 2) {
+        return std::nullopt;
+    }
+    const bool init_first = IsImmediateU32(table.phi->Arg(0));
+    const IR::Value init = table.phi->Arg(init_first ? 0 : 1);
+    const IR::Inst* const next = table.phi->Arg(init_first ? 1 : 0).TryInst();
+    if (!IsImmediateU32(init) || !next || next->GetOpcode() != IR::Opcode::IAdd32) {
+        return std::nullopt;
+    }
+    const bool phi_first = next->Arg(0).TryInst() == table.phi;
+    const IR::Value base = next->Arg(phi_first ? 0 : 1);
+    const IR::Value step = next->Arg(phi_first ? 1 : 0);
+    if (base.TryInst() != table.phi || !IsImmediateU32(step) || step.U32() != 1) {
+        return std::nullopt;
+    }
+    table.init = init.U32();
+    const u32 next_limit = LoopLimit(next);
+    const u32 phi_limit = LoopLimit(table.phi);
+    const u64 limit = std::max<u64>(next_limit, phi_limit == 0 ? 0 : u64{phi_limit} + 1);
+    if (limit <= table.init || limit - table.init > MAX_LOOP_TABLE_COUNT) {
+        return std::nullopt;
+    }
+    table.count = static_cast<u32>(limit - table.init);
+    for (u32 i = 0; i < table.count; ++i) {
+        if (EvaluateLoopOffset(off_dw, table.init + i) > (INT32_MAX >> 2)) {
+            return std::nullopt;
+        }
+    }
+    return table;
+}
+
+static std::string DescribeValue(const IR::Value& value, u32 depth = 0);
+
+static void ReportSrtFailure(PassInfo& pass_info, const IR::Value& off_dw) {
+    const std::string offset = DescribeValue(off_dw);
+    LOG_ERROR(Render_Recompiler,
+              "Failed to compute offset for SRT walker: shader {:#x} stage {} offset {}",
+              pass_info.info->pgm_hash, pass_info.info->hw_stage, offset);
+    pass_info.info->MarkSuspect("SRT walker offset " + offset);
+}
+
 static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& pass_info,
                          Xbyak::CodeGenerator& c) {
     if (subtree->GetOpcode() == IR::Opcode::ReadConst && subtree->Flags<u16>() == 0 ||
@@ -594,7 +743,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     }
 
     if (!PushPtr(c, pass_info, off_dw)) {
-        LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
+        ReportSrtFailure(pass_info, off_dw);
         return;
     }
     PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
@@ -609,8 +758,23 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
         if (src_off_dw.IsImmediate()) {
             c.mov(r10d, ptr[rdi + (src_off_dw.U32() << 2)]);
         } else {
+            const auto table = use->GetOpcode() == IR::Opcode::ReadConst &&
+                                       !pass_info.GetUsesAsPointer(use)
+                                   ? MatchLoopTable(src_off_dw)
+                                   : std::nullopt;
+            if (table && u32{pass_info.dst_off_dw} + table->count <= UINT16_MAX) {
+                for (u32 i = 0; i < table->count; ++i) {
+                    const u32 offset_dw = EvaluateLoopOffset(src_off_dw, table->init + i);
+                    c.mov(r10d, ptr[rdi + (offset_dw << 2)]);
+                    c.mov(ptr[rsi + ((pass_info.dst_off_dw + i) << 2)], r10d);
+                }
+                SetFlatbufOffset(use, pass_info.dst_off_dw);
+                pass_info.loop_tables.emplace(use, *table);
+                pass_info.dst_off_dw += static_cast<u16>(table->count);
+                continue;
+            }
             if (!ComputeOffset(c, r10d, pass_info, src_off_dw)) {
-                LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
+                ReportSrtFailure(pass_info, src_off_dw);
                 continue;
             }
             c.shl(r10d, 2);
@@ -649,6 +813,7 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
         signals->RegisterAccessViolationHandler(SrtWalkerSignalHandler, priority);
     }
 
+    pass_info.info = &info;
     info.srt_info.walker_func = c.getCurr<PFN_SrtWalker>();
     pass_info.dst_off_dw = NUM_USER_DATA_REGS;
     ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);
@@ -669,6 +834,22 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     }
 
     info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
+}
+
+static std::string DescribeValue(const IR::Value& value, u32 depth) {
+    const auto* inst = value.TryInst();
+    if (!inst) {
+        return value.Type() == IR::Type::U32 ? fmt::format("{:#x}", value.U32()) : "imm";
+    }
+    std::string text{magic_enum::enum_name(inst->GetOpcode())};
+    if (depth >= 3) {
+        return text;
+    }
+    text += "(";
+    for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+        text += (arg == 0 ? "" : ", ") + DescribeValue(inst->Arg(arg), depth + 1);
+    }
+    return text + ")";
 }
 
 static bool IsReadConstSource(const IR::Value base) {
@@ -829,8 +1010,12 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
             inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
             continue;
         }
-        ASSERT_MSG(IsReadConstSource(base->Arg(0)), "ReadConst base low not from constant memory");
-        ASSERT_MSG(IsReadConstSource(base->Arg(1)), "ReadConst base high not from constant memory");
+        ASSERT_MSG(IsReadConstSource(base->Arg(0)),
+                   "ReadConst base low not from constant memory: {}",
+                   DescribeValue(base->Arg(0)));
+        ASSERT_MSG(IsReadConstSource(base->Arg(1)),
+                   "ReadConst base high not from constant memory: {}",
+                   DescribeValue(base->Arg(1)));
 
         IR::Inst* ptr_lo = base->Arg(0).Inst();
         ptr_lo = pass_info.DeduplicateInstruction(ptr_lo);
@@ -853,6 +1038,24 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
         ASSERT(pass_info.vn_to_inst.contains(pass_info.gvn_table.GetValueNumber(readconst)));
         IR::Inst* original = pass_info.DeduplicateInstruction(readconst);
         SetFlatbufOffset(readconst, GetFlatbufOffset(original));
+    }
+    for (IR::Inst* readconst : all_readconsts) {
+        const auto it = pass_info.loop_tables.find(pass_info.DeduplicateInstruction(readconst));
+        if (it == pass_info.loop_tables.end() || !readconst->HasUses()) {
+            continue;
+        }
+        const LoopTable& table = it->second;
+        IR::IREmitter ir{*readconst->GetParent(),
+                         IR::Block::InstructionList::s_iterator_to(*readconst)};
+        const IR::U32 counter{IR::Value{table.phi}};
+        const IR::U32 index =
+            table.init == 0 ? counter : IR::U32{ir.ISub(counter, ir.Imm32(table.init))};
+        readconst->ReplaceUsesWith(ir.ReadConstArray(
+            ir.Imm32(u32{GetFlatbufOffset(readconst)}), index, ir.Imm32(table.count)));
+    }
+    if (!pass_info.loop_tables.empty()) {
+        LOG_INFO(Render_Recompiler, "SRT walker: shader {:#x} stage {} uses {} loop table(s)",
+                 program.info.pgm_hash, program.info.hw_stage, pass_info.loop_tables.size());
     }
 
     program.info.RefreshFlatBuf();
